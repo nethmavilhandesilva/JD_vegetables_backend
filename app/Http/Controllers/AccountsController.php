@@ -484,19 +484,21 @@ class AccountsController extends Controller
                 ->selectRaw('COUNT(*) AS records')
                 ->selectRaw("COUNT(DISTINCT CASE WHEN {$billNo} IS NOT NULL AND {$billNo} <> '' THEN {$billNo} END) AS bills")
                 ->selectRaw('SUM(COALESCE(' . $this->col($table, 'SupplierTotal') . ',0)) AS total')
+                ->selectRaw('SUM(COALESCE(' . $this->col($table, 'Kuliya') . ',0) + COALESCE(' . $this->col($table, 'CustomerPackCost') . ',0)) AS bag_cost')
                 ->selectRaw('MAX(' . $this->col($table, 'Date', 'NULL') . ') AS last_date')
                 ->groupBy(DB::raw('UPPER(TRIM(s.supplier_code))'))
                 ->get();
 
             foreach ($rows as $r) {
                 $m = $merged[$r->supplier_code] ?? [
-                    'supplier_code' => $r->supplier_code, 'records' => 0, 'bills' => 0, 'total' => 0.0, 'last_date' => null, 'in_today' => false,
+                    'supplier_code' => $r->supplier_code, 'records' => 0, 'bills' => 0, 'total' => 0.0, 'bag_cost' => 0.0, 'last_date' => null, 'in_today' => false,
                     'bill_nos' => [],
                 ];
 
                 $m['records'] += (int) $r->records;
                 $m['bills'] += (int) $r->bills;
                 $m['total'] += (float) $r->total;
+                $m['bag_cost'] += (float) $r->bag_cost;
                 if ($source === 'today') {
                     $m['in_today'] = true;
                 }
@@ -538,7 +540,9 @@ class AccountsController extends Controller
             return [
                 'advance' => round($advance, 2),
                 'hire' => round($hire, 2),
-                'net' => round($m['total'] - $advance - $hire, 2),
+                // Same as the printed supplier bill: bag cost (kuliya + bags) is added
+                'bag_cost' => round($m['bag_cost'], 2),
+                'net' => round($m['total'] + $m['bag_cost'] - $advance - $hire, 2),
                 'supplier_code' => (string) $m['supplier_code'],
                 'full_name' => $name && strtoupper($name) !== $m['supplier_code'] ? $name : null,
                 'records' => $m['records'],
@@ -566,6 +570,8 @@ class AccountsController extends Controller
                 ->selectRaw($this->col($table, 'SupplierWeight', 'NULL') . ' AS SupplierWeight')
                 ->selectRaw($this->col($table, 'SupplierPricePerKg') . ' AS SupplierPricePerKg')
                 ->selectRaw($this->col($table, 'SupplierTotal') . ' AS SupplierTotal')
+                ->selectRaw($this->col($table, 'Kuliya') . ' AS Kuliya')
+                ->selectRaw($this->col($table, 'CustomerPackCost') . ' AS CustomerPackCost')
                 ->selectRaw($this->col($table, 'supplier_bill_no', 'NULL') . ' AS supplier_bill_no')
                 ->selectRaw($this->col($table, 'supplier_bill_printed', 'NULL') . ' AS supplier_bill_printed')
                 ->selectRaw($this->col($table, 'Date', 'NULL') . ' AS Date')
@@ -584,10 +590,13 @@ class AccountsController extends Controller
                 // Printed bill: the advance / hire deducted on it; not printed yet: still on the supplier
                 $c = $billNo !== '' ? ($charges[(string) $billNo] ?? ['advance' => 0.0, 'hire' => 0.0]) : $pending;
                 $total = round((float) $lines->sum(fn ($l) => (float) $l->SupplierTotal), 2);
+                // Bag cost (kuliya + bags) is added, same as the printed supplier bill
+                $bagCost = round((float) $lines->sum(fn ($l) => (float) ($l->Kuliya ?? 0) + (float) ($l->CustomerPackCost ?? 0)), 2);
                 return [
                     'advance' => round($c['advance'], 2),
                     'hire' => round($c['hire'], 2),
-                    'net' => round($total - $c['advance'] - $c['hire'], 2),
+                    'bag_cost' => $bagCost,
+                    'net' => round($total + $bagCost - $c['advance'] - $c['hire'], 2),
                     'bill_no' => $billNo !== '' ? $billNo : null,
                     'printed' => $billNo !== '' && $lines->contains(fn ($l) => $l->supplier_bill_printed === 'Y'),
                     'records' => $lines->count(),
