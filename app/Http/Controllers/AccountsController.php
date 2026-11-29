@@ -40,7 +40,21 @@ class AccountsController extends Controller
     private function customerLineTotal(string $table): string
     {
         return 'COALESCE(s.weight,0) * COALESCE(s.price_per_kg,0) + COALESCE(s.packs,0) * COALESCE('
-            . $this->col($table, 'CustomerPackCost') . ',0) + COALESCE(' . $this->col($table, 'Kuliya') . ',0)';
+            . $this->col($table, 'CustomerPackCost') . ',0) + ' . $this->billKuliyaSql($table);
+    }
+
+    /**
+     * Kuliya (bag cost) of a record as printed on the bills: 0 for BOX items (item name with
+     * "box" in any case, e.g. "Mango (Box)"), same as utils/billDate.js on the frontend.
+     */
+    private function billKuliyaSql(string $table): string
+    {
+        return "(CASE WHEN UPPER(COALESCE(s.item_name,'')) LIKE '%BOX%' THEN 0 ELSE COALESCE(" . $this->col($table, 'Kuliya') . ',0) END)';
+    }
+
+    private static function isBoxItem($itemName): bool
+    {
+        return stripos((string) $itemName, 'box') !== false;
     }
 
     /** Settlement rows (customer_bill_settlements), with the newer columns read safely. */
@@ -484,7 +498,7 @@ class AccountsController extends Controller
                 ->selectRaw('COUNT(*) AS records')
                 ->selectRaw("COUNT(DISTINCT CASE WHEN {$billNo} IS NOT NULL AND {$billNo} <> '' THEN {$billNo} END) AS bills")
                 ->selectRaw('SUM(COALESCE(' . $this->col($table, 'SupplierTotal') . ',0)) AS total')
-                ->selectRaw('SUM(COALESCE(' . $this->col($table, 'Kuliya') . ',0) + COALESCE(' . $this->col($table, 'CustomerPackCost') . ',0)) AS bag_cost')
+                ->selectRaw('SUM(' . $this->billKuliyaSql($table) . ' + COALESCE(' . $this->col($table, 'CustomerPackCost') . ',0)) AS bag_cost')
                 ->selectRaw('MAX(' . $this->col($table, 'Date', 'NULL') . ') AS last_date')
                 ->groupBy(DB::raw('UPPER(TRIM(s.supplier_code))'))
                 ->get();
@@ -591,7 +605,7 @@ class AccountsController extends Controller
                 $c = $billNo !== '' ? ($charges[(string) $billNo] ?? ['advance' => 0.0, 'hire' => 0.0]) : $pending;
                 $total = round((float) $lines->sum(fn ($l) => (float) $l->SupplierTotal), 2);
                 // Bag cost (kuliya + bags) is added, same as the printed supplier bill
-                $bagCost = round((float) $lines->sum(fn ($l) => (float) ($l->Kuliya ?? 0) + (float) ($l->CustomerPackCost ?? 0)), 2);
+                $bagCost = round((float) $lines->sum(fn ($l) => (self::isBoxItem($l->item_name) ? 0 : (float) ($l->Kuliya ?? 0)) + (float) ($l->CustomerPackCost ?? 0)), 2);
                 return [
                     'advance' => round($c['advance'], 2),
                     'hire' => round($c['hire'], 2),
