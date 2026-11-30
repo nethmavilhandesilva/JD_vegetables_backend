@@ -19,6 +19,12 @@ class AccountsController extends Controller
     /** Today's records (sales) and earlier days (sales_histories): both are read. */
     private const TABLES = ['sales' => 'today', 'sales_histories' => 'history'];
 
+    /**
+     * First full day of the Cash / Credit buttons on Sales Entry. Before them credit_transaction
+     * 'N' was worked out by the page (or was the server's default), so it does not mean paid.
+     */
+    private const CASH_BILLS_FROM = '2026-11-18';
+
     /** Column expression, or a fallback when an older table does not have that column. */
     private function col(string $table, string $column, string $fallback = '0'): string
     {
@@ -50,6 +56,13 @@ class AccountsController extends Controller
     private function billKuliyaSql(string $table): string
     {
         return "(CASE WHEN UPPER(COALESCE(s.item_name,'')) LIKE '%BOX%' THEN 0 ELSE COALESCE(" . $this->col($table, 'Kuliya') . ',0) END)';
+    }
+
+    /** 1 when the record was entered as Cash on Sales Entry, otherwise 0. */
+    private function cashSql(string $table): string
+    {
+        return '(CASE WHEN ' . $this->col($table, 'credit_transaction', 'NULL') . " = 'N' AND "
+            . $this->col($table, 'Date', 'NULL') . " >= '" . self::CASH_BILLS_FROM . "' THEN 1 ELSE 0 END)";
     }
 
     private static function isBoxItem($itemName): bool
@@ -150,6 +163,7 @@ class AccountsController extends Controller
     /**
      * Customers by bill status. A bill (bill date + bill no) is settled when the money received
      * for it covers its total, or when it was closed with a smaller amount ("fully settle").
+     * A printed Sales Entry bill whose records are all Cash is fully received on its own.
      * credit:   the customer's bills that are still open (unprinted bills are always open)
      * received: the customer's settled bills
      * A customer with both kinds of bills is in both lists.
@@ -171,6 +185,7 @@ class AccountsController extends Controller
                 ->selectRaw('MAX(' . $this->col($table, 'customer_name', 'NULL') . ') AS sales_name')
                 ->selectRaw("SUM(CASE WHEN s.bill_printed = 'Y' THEN 0 ELSE 1 END) AS unprinted_records")
                 ->selectRaw('SUM(' . $this->customerLineTotal($table) . ') AS total')
+                ->selectRaw('MIN(' . $this->cashSql($table) . ') AS all_cash')
                 ->groupBy(DB::raw('UPPER(TRIM(s.customer_code))'), DB::raw($date), 's.bill_no')
                 ->get();
 
@@ -186,8 +201,9 @@ class AccountsController extends Controller
 
                 $day = $r->bill_date ? substr((string) $r->bill_date, 0, 10) : '';
                 $key = ($r->bill_no !== null && $r->bill_no !== '') ? $day . '|' . $r->bill_no : 'unprinted';
-                $bill = $bills[$code][$key] ?? ['key' => $key, 'date' => $day ?: null, 'total' => 0.0];
+                $bill = $bills[$code][$key] ?? ['key' => $key, 'date' => $day ?: null, 'total' => 0.0, 'cash' => $key !== 'unprinted'];
                 $bill['total'] += (float) $r->total;
+                $bill['cash'] = $bill['cash'] && (int) $r->all_cash === 1;
                 $bills[$code][$key] = $bill;
             }
         }
@@ -232,6 +248,11 @@ class AccountsController extends Controller
             foreach ($list as $key => $b) {
                 $k = $code . '|' . $key;
                 $received = $paid[$k] ?? 0.0;
+                if (!empty($b['cash']) && $b['total'] > 0) {
+                    // Payments already entered for a cash bill are part of its total, not extra
+                    $received = max($received, $b['total']);
+                    if ($b['date'] > ($lastReceived[$code] ?? '')) $lastReceived[$code] = $b['date'];
+                }
                 $settled = $key !== 'unprinted' && $b['total'] > 0
                     && (!empty($closed[$k]) || $received >= round($b['total'], 2) - 0.009);
                 $grp = $settled ? 'done' : 'open';
@@ -289,6 +310,7 @@ class AccountsController extends Controller
                 ->selectRaw($this->col($table, 'CustomerPackCost') . ' AS CustomerPackCost')
                 ->selectRaw($this->col($table, 'Kuliya') . ' AS Kuliya')
                 ->selectRaw($this->col($table, 'credit_transaction', 'NULL') . ' AS credit_transaction')
+                ->selectRaw($this->cashSql($table) . ' AS is_cash')
                 ->selectRaw($this->col($table, 'given_amount', 'NULL') . ' AS given_amount')
                 ->selectRaw($this->col($table, 'Date', 'NULL') . ' AS Date')
                 ->selectRaw($this->col($table, 'created_at', 'NULL') . ' AS created_at')
