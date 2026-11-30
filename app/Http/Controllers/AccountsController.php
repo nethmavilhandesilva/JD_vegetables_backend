@@ -396,49 +396,6 @@ class AccountsController extends Controller
         return response()->json(['deleted' => true]);
     }
 
-    /** Add a customer loan by hand (shown and settled like a bill). */
-    public function storeLoan(Request $request)
-    {
-        if (!$this->tableExists('customer_manual_loans')) {
-            return response()->json(['message' => 'Import database/sql/2026_11_27_customer_manual_loans.sql first.'], 500);
-        }
-        $data = $request->validate([
-            'customer_code' => 'required|string|max:50',
-            'loan_date'     => 'required|date',
-            'ref_no'        => 'nullable|string|max:50',
-            'amount'        => 'required|numeric|gt:0',
-            'note'          => 'nullable|string|max:255',
-        ]);
-        $code = strtoupper(trim($data['customer_code']));
-        if ($code === '') {
-            return response()->json(['message' => 'Enter the customer code.'], 422);
-        }
-        $id = DB::table('customer_manual_loans')->insertGetId([
-            'customer_code' => $code,
-            'loan_date'     => substr($data['loan_date'], 0, 10),
-            'ref_no'        => trim((string) ($data['ref_no'] ?? '')) ?: null,
-            'amount'        => round((float) $data['amount'], 2),
-            'note'          => trim((string) ($data['note'] ?? '')) ?: null,
-            'created_at'    => now(),
-            'updated_at'    => now(),
-        ]);
-        return response()->json(['id' => $id, 'customer_code' => $code], 201);
-    }
-
-    /** Remove a loan typed in by mistake, with the payments saved against it. */
-    public function destroyLoan(int $id)
-    {
-        if ($this->tableExists('customer_manual_loans')) {
-            DB::transaction(function () use ($id) {
-                if ($this->tableExists('customer_bill_settlements')) {
-                    DB::table('customer_bill_settlements')->where('bill_key', 'loan|' . $id)->delete();
-                }
-                DB::table('customer_manual_loans')->where('id', $id)->delete();
-            });
-        }
-        return response()->json(['deleted' => true]);
-    }
-
     /**
      * Advance / hire deducted on each printed supplier bill (saved in supplier_bill_links when
      * the bill was printed; the latest row of a bill number counts): bill_no => [advance, hire, supplier_code].

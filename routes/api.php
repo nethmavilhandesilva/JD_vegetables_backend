@@ -16,6 +16,7 @@ use App\Http\Controllers\SalesEntryController;
 use App\Http\Controllers\CommissionController;
 use App\Http\Controllers\NewSupplierBillController;
 use App\Http\Controllers\AccountsController;
+use App\Http\Controllers\ManualLoanController;
 use App\Http\Controllers\TtsController;
 use App\Models\Setting;
 
@@ -60,8 +61,16 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/accounts/customers/{code}', [AccountsController::class, 'customerBills']);
     Route::post('/accounts/customers/{code}/settlements', [AccountsController::class, 'storeSettlement']);
     Route::delete('/accounts/customer-settlements/{id}', [AccountsController::class, 'destroySettlement']);
-    Route::post('/accounts/customer-loans', [AccountsController::class, 'storeLoan']);
-    Route::delete('/accounts/customer-loans/{id}', [AccountsController::class, 'destroyLoan']);
+    // Loans typed in by hand (old customer loans / supplier loans) and their payments
+    Route::get('/accounts/customer-loans', [ManualLoanController::class, 'customerLoans']);
+    Route::post('/accounts/customer-loans', [ManualLoanController::class, 'storeCustomerLoan']);
+    Route::post('/accounts/customer-loans/{id}/settlements', [ManualLoanController::class, 'settleCustomerLoan']);
+    Route::delete('/accounts/customer-loans/{id}', [ManualLoanController::class, 'destroyCustomerLoan']);
+    Route::get('/accounts/supplier-loans', [ManualLoanController::class, 'supplierLoans']);
+    Route::post('/accounts/supplier-loans', [ManualLoanController::class, 'storeSupplierLoan']);
+    Route::post('/accounts/supplier-loans/{id}/settlements', [ManualLoanController::class, 'settleSupplierLoan']);
+    Route::delete('/accounts/supplier-loans/{id}', [ManualLoanController::class, 'destroySupplierLoan']);
+    Route::delete('/accounts/supplier-loan-settlements/{id}', [ManualLoanController::class, 'destroySupplierPayment']);
     Route::get('/accounts/suppliers', [AccountsController::class, 'suppliers']);
     Route::get('/accounts/suppliers/{code}', [AccountsController::class, 'supplierBills']);
     Route::put('/accounts/supplier-lines', [AccountsController::class, 'updateSupplierLines']);
