@@ -382,23 +382,4 @@ public function deleteLoanRecord(Request $request)
             ], 500);
         }
     }
-    public function getAllCodes() {
-    return response()->json(\App\Models\Supplier::select('id', 'code', 'name')->get());
-}
-    public function getFarmerFullReport(Request $request) {
-    $code = $request->query('code');
-    $supplier = \App\Models\Supplier::where('code', $code)->first();
-    if (!$supplier) return response()->json(['success' => false], 404);
-
-    $loans = \App\Models\SupplierLoan::where('code', $code)->orderBy('created_at', 'desc')->get();
-    $sales = \App\Models\Sale::where('supplier_code', $code)->orderBy('Date', 'desc')->get();
-
-    return response()->json([
-        'success' => true,
-        'profile' => $supplier,
-        'loans' => $loans,
-        'sales' => $sales
-    ]);
-}
-
 }

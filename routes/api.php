@@ -17,6 +17,7 @@ use App\Http\Controllers\CommissionController;
 use App\Http\Controllers\NewSupplierBillController;
 use App\Http\Controllers\AccountsController;
 use App\Http\Controllers\ManualLoanController;
+use App\Http\Controllers\SupplierFullReportController;
 use App\Http\Controllers\TtsController;
 use App\Models\Setting;
 
@@ -49,8 +50,8 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::post('/customers/update/{customer}', [CustomerController::class, 'apiUpdate']);
     Route::delete('/customers/{customer}', [CustomerController::class, 'apiDestroy']);
     //new supplier dashboarrd routes
-    Route::get('/suppliers/all-codes', [SupplierLoanController::class, 'getAllCodes']);
-    Route::get('/suppliers/full-report', [SupplierLoanController::class, 'getFarmerFullReport']);
+    Route::get('/suppliers/all-codes', [SupplierFullReportController::class, 'codes']);
+    Route::get('/suppliers/full-report', [SupplierFullReportController::class, 'show']);
     //Kuliya Report
     Route::get('/sales/todays-kuliya', [SalesEntryController::class, 'getTodaysKuliya']);
     //fetching sales to table bellow
