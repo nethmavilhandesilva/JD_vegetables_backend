@@ -16,6 +16,7 @@ use App\Http\Controllers\SalesEntryController;
 use App\Http\Controllers\CommissionController;
 use App\Http\Controllers\NewSupplierBillController;
 use App\Http\Controllers\AccountsController;
+use App\Http\Controllers\CustomerChequeController;
 use App\Http\Controllers\ManualLoanController;
 use App\Http\Controllers\SupplierFullReportController;
 use App\Http\Controllers\TtsController;
@@ -75,6 +76,10 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/accounts/suppliers', [AccountsController::class, 'suppliers']);
     Route::get('/accounts/suppliers/{code}', [AccountsController::class, 'supplierBills']);
     Route::put('/accounts/supplier-lines', [AccountsController::class, 'updateSupplierLines']);
+    Route::get('/accounts/cheques', [CustomerChequeController::class, 'index']);
+    Route::post('/accounts/cheques', [CustomerChequeController::class, 'store']);
+    Route::put('/accounts/cheques/{id}', [CustomerChequeController::class, 'update']);
+    Route::delete('/accounts/cheques/{id}', [CustomerChequeController::class, 'destroy']);
     Route::get('/accounts/workers', [AccountsController::class, 'workers']);
     Route::post('/accounts/workers', [AccountsController::class, 'storeWorker']);
     Route::put('/accounts/workers/{worker}', [AccountsController::class, 'updateWorker']);
