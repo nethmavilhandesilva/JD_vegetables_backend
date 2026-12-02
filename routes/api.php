@@ -79,6 +79,7 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/accounts/cheques', [CustomerChequeController::class, 'index']);
     Route::post('/accounts/cheques', [CustomerChequeController::class, 'store']);
     Route::put('/accounts/cheques/{id}', [CustomerChequeController::class, 'update']);
+    Route::patch('/accounts/cheques/{id}/status', [CustomerChequeController::class, 'updateStatus']);
     Route::delete('/accounts/cheques/{id}', [CustomerChequeController::class, 'destroy']);
     Route::get('/accounts/workers', [AccountsController::class, 'workers']);
     Route::post('/accounts/workers', [AccountsController::class, 'storeWorker']);
