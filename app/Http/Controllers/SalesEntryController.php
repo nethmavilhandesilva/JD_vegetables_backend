@@ -1014,6 +1014,174 @@ class SalesEntryController extends Controller
         }
     }
 
+    /**
+     * New record for an earlier day (Sales Entry date filter): saved in sales_histories with that
+     * date, not in today's sales. Same calculations as store(). POST /sales/history
+     */
+    public function storeHistory(Request $request): JsonResponse
+    {
+        $validated = $request->validate([
+            'date'               => 'required|date_format:Y-m-d',
+            'supplier_code'      => 'required|string|max:255',
+            'customer_code'      => 'required|string|max:255',
+            'customer_name'      => 'nullable|string|max:255',
+            'item_code'          => 'required|string|exists:items,no',
+            'item_name'          => 'required|string|max:255',
+            'weight'             => 'required|numeric',
+            'price_per_kg'       => 'required|numeric',
+            'pack_due'           => 'nullable|numeric',
+            'packs'              => 'required|numeric',
+            'bill_no'            => 'nullable|string|max:255',
+            'bill_printed'       => 'nullable|string|in:N,Y',
+            'kuliya'             => 'nullable|numeric',
+            'credit_transaction' => 'nullable|string|in:Y,N',
+        ]);
+        $workingDate = substr((string) (Setting::value('value') ?? now()->toDateString()), 0, 10);
+        if ($validated['date'] >= $workingDate) {
+            return response()->json(['message' => 'Records for ' . $validated['date'] . ' go to today\'s bills: clear the date to enter them.'], 422);
+        }
+
+        try {
+            $item = Item::where('no', $validated['item_code'])->first();
+            $bagWeightPerUnit = (float) ($item->bag_real_price ?? 0);
+            $numPacks = (int) $validated['packs'];
+            $pricePerKg = (float) $validated['price_per_kg'];
+            $netWeight = (float) $validated['weight'] - $bagWeightPerUnit * $numPacks;
+            $total = $netWeight * $pricePerKg;
+            $kuliya = $request->filled('kuliya') ? (float) $validated['kuliya'] : $this->calculateKuliya($numPacks);
+            $commission = $this->findCommissionAmount($validated['item_code'], $validated['supplier_code'], $pricePerKg);
+            $supplierPrice = abs($pricePerKg - $commission);
+            $supplierTotal = $netWeight * $supplierPrice;
+            $bagPrice = $item->pack_cost ?? 0;
+            $bagLabour = $item->pack_due ?? 0;
+            $printed = $validated['bill_printed'] ?? null;
+
+            $fields = [
+                'supplier_code'         => $validated['supplier_code'],
+                'customer_code'         => strtoupper($validated['customer_code']),
+                'customer_name'         => $validated['customer_name'] ?? null,
+                'code'                  => $validated['item_code'],
+                'item_code'             => $validated['item_code'],
+                'item_name'             => $validated['item_name'],
+                'weight'                => $netWeight,
+                'price_per_kg'          => $pricePerKg,
+                'pack_due'              => $validated['pack_due'] ?? 0,
+                'total'                 => $total,
+                'packs'                 => $numPacks,
+                'CustomerPackCost'      => $bagPrice,
+                'CustomerPackLabour'    => $bagLabour,
+                'SupplierWeight'        => $netWeight,
+                'SupplierPricePerKg'    => $supplierPrice,
+                'SupplierTotal'         => $supplierTotal,
+                'SupplierPackCost'      => $bagPrice,
+                'SupplierPackLabour'    => $bagLabour,
+                'profit'                => $total - $supplierTotal,
+                'breakdown_history'     => json_encode([['time' => now('Asia/Colombo')->format('h:i A'), 'weight' => (float) $validated['weight'], 'packs' => $numPacks]]),
+                // Added to a bill that is already printed: printed with it; otherwise a new bill
+                'Processed'             => $printed === 'Y' ? 'Y' : 'N',
+                'CustomerBillEnteredOn' => now(),
+                'UniqueCode'            => auth()->user()->user_id ?? null,
+                'Date'                  => $validated['date'],
+                'ip_address'            => $request->ip(),
+                'bill_printed'          => $printed,
+                'bill_no'               => $validated['bill_no'] ?? null,
+                'commission_amount'     => $commission,
+                'bag_real_weight'       => $bagWeightPerUnit,
+                'Kuliya'                => $kuliya,
+                'credit_transaction'    => $validated['credit_transaction'] ?? null,
+                'created_at'            => now(),
+                'updated_at'            => now(),
+            ];
+            $columns = array_map('strtolower', Schema::getColumnListing('sales_histories'));
+            $fields = array_filter($fields, fn ($k) => in_array(strtolower($k), $columns, true), ARRAY_FILTER_USE_KEY);
+
+            $id = DB::table('sales_histories')->insertGetId($fields);
+            return response()->json(['success' => true, 'sales' => [DB::table('sales_histories')->where('id', $id)->first()]]);
+        } catch (\Throwable $e) {
+            Log::error('SalesEntryController@storeHistory FAILED', ['message' => $e->getMessage()]);
+            return response()->json(['success' => false, 'message' => $e->getMessage()], 500);
+        }
+    }
+
+    /** F5 (hold) on an earlier day: these new records become that day's unprinted bill. POST /sales/history/hold */
+    public function holdHistory(Request $request): JsonResponse
+    {
+        $data = $request->validate(['sales_ids' => 'required|array|min:1', 'sales_ids.*' => 'integer']);
+        $rows = $this->ownHistoryRows($data['sales_ids']);
+        $set = ['bill_printed' => 'N'];
+        if (Schema::hasColumn('sales_histories', 'Processed')) $set['Processed'] = 'Y';
+        DB::table('sales_histories')->whereIn('id', $rows->pluck('id'))
+            ->where(fn ($q) => $q->whereNull('bill_printed')->orWhere('bill_printed', ''))->update($set);
+        return response()->json(['success' => true]);
+    }
+
+    /**
+     * Print a bill of an earlier day: its records get a bill number (the bill's own number when it
+     * already has one) and are marked printed. No SMS. POST /sales/history/mark-printed
+     */
+    public function markHistoryPrinted(Request $request): JsonResponse
+    {
+        $data = $request->validate([
+            'sales_ids'          => 'required|array|min:1',
+            'sales_ids.*'        => 'integer',
+            'credit_transaction' => 'nullable|string|in:Y,N',
+        ]);
+        try {
+            $billNo = DB::transaction(function () use ($data) {
+                $rows = $this->ownHistoryRows($data['sales_ids'], true);
+                if ($rows->isEmpty()) {
+                    throw new \RuntimeException('These records were not found in sales history.');
+                }
+                $billNo = $rows->first(fn ($r) => $r->bill_no !== null && $r->bill_no !== '')->bill_no ?? $this->generateNewBillNumber();
+                $columns = array_map('strtolower', Schema::getColumnListing('sales_histories'));
+                foreach ($rows as $r) {
+                    $set = [
+                        'bill_printed'           => 'Y',
+                        'Processed'              => 'Y',
+                        'bill_no'                => $billNo,
+                        'FirstTimeBillPrintedOn' => $r->FirstTimeBillPrintedOn ?? now(),
+                        'updated_at'             => now(),
+                    ];
+                    if (($r->bill_printed ?? null) === 'Y') $set['BillReprintAfterchanges'] = now();
+                    if (!empty($data['credit_transaction'])) $set['credit_transaction'] = $data['credit_transaction'];
+                    $set = array_filter($set, fn ($k) => in_array(strtolower($k), $columns, true), ARRAY_FILTER_USE_KEY);
+                    DB::table('sales_histories')->where('id', $r->id)->update($set);
+                }
+                return $billNo;
+            });
+            return response()->json(['status' => 'success', 'bill_no' => $billNo]);
+        } catch (\Throwable $e) {
+            Log::error('SalesEntryController@markHistoryPrinted FAILED', ['message' => $e->getMessage()]);
+            return response()->json(['status' => 'error', 'message' => $e->getMessage()], 422);
+        }
+    }
+
+    /** Delete a record of an earlier day that is not printed yet. DELETE /sales/history/{id} */
+    public function destroyHistory(int $id): JsonResponse
+    {
+        $row = $this->ownHistoryRows([$id])->first();
+        if (!$row) {
+            return response()->json(['message' => 'Record not found in sales history.'], 404);
+        }
+        if (($row->bill_printed ?? null) === 'Y') {
+            return response()->json(['message' => 'This record is on a printed bill: change it instead of deleting it.'], 422);
+        }
+        DB::table('sales_histories')->where('id', $id)->delete();
+        return response()->json(['success' => true]);
+    }
+
+    /** sales_histories rows with these ids that the user may change (a User only their own). */
+    private function ownHistoryRows(array $ids, bool $lock = false)
+    {
+        $query = DB::table('sales_histories')->whereIn('id', $ids);
+        if ($lock) $query->lockForUpdate();
+        $user = auth()->user();
+        if ($user && $user->role === 'User' && Schema::hasColumn('sales_histories', 'UniqueCode')) {
+            $query->where(fn ($q) => $q->whereNull('UniqueCode')->orWhere('UniqueCode', $user->user_id));
+        }
+        return $query->get();
+    }
+
     /** One Salesadjustment row for a history edit (best effort: a logging problem never blocks the edit). */
     private function logHistoryAdjustment(array $r, string $type): void
     {

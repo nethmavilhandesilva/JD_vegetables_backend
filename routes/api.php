@@ -184,6 +184,10 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/sales', [SalesEntryController::class, 'index']);
     Route::get('/sales/history', [SalesEntryController::class, 'historyByDate']);
     Route::put('/sales/history/{id}', [SalesEntryController::class, 'updateHistory'])->whereNumber('id');
+    Route::post('/sales/history', [SalesEntryController::class, 'storeHistory']);
+    Route::post('/sales/history/hold', [SalesEntryController::class, 'holdHistory']);
+    Route::post('/sales/history/mark-printed', [SalesEntryController::class, 'markHistoryPrinted']);
+    Route::delete('/sales/history/{id}', [SalesEntryController::class, 'destroyHistory'])->whereNumber('id');
     Route::post('/sales', [SalesEntryController::class, 'store']);
     Route::put('/sales/{sale}', [SalesEntryController::class, 'update']);
     Route::delete('/sales/{sale}', [SalesEntryController::class, 'destroy']);
