@@ -443,6 +443,8 @@ class SalesEntryController extends Controller
                     'CustomerPackCost' => (float) ($sale->CustomerPackCost ?? 0),
                     'Kuliya' => (float) ($sale->Kuliya ?? 0),
                     'commission_amount' => (float) ($sale->commission_amount ?? 0),
+                    // Working date of the sale, printed on the bill the customer opens from the link
+                    'Date' => $sale->Date ? substr((string) $sale->Date, 0, 10) : null,
                 ];
             }
 
