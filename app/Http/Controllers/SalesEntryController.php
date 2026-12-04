@@ -1156,18 +1156,59 @@ class SalesEntryController extends Controller
         }
     }
 
-    /** Delete a record of an earlier day that is not printed yet. DELETE /sales/history/{id} */
+    /**
+     * Delete a record of an earlier day. Same as deleting today's record: a printed one is logged
+     * in the adjustments report (original + deleted) and the admin gets the SMS. DELETE /sales/history/{id}
+     */
     public function destroyHistory(int $id): JsonResponse
     {
         $row = $this->ownHistoryRows([$id])->first();
         if (!$row) {
             return response()->json(['message' => 'Record not found in sales history.'], 404);
         }
-        if (($row->bill_printed ?? null) === 'Y') {
-            return response()->json(['message' => 'This record is on a printed bill: change it instead of deleting it.'], 422);
+        try {
+            if (($row->bill_printed ?? null) === 'Y') {
+                $this->logHistoryAdjustment((array) $row, 'original');
+                $this->logHistoryAdjustment((array) $row, 'deleted');
+                $this->notifyPrintedSaleDeleted($row);
+            }
+            DB::table('sales_histories')->where('id', $id)->delete();
+            return response()->json(['success' => true]);
+        } catch (\Throwable $e) {
+            Log::error('SalesEntryController@destroyHistory FAILED', ['id' => $id, 'message' => $e->getMessage()]);
+            return response()->json(['success' => false, 'message' => $e->getMessage()], 500);
         }
-        DB::table('sales_histories')->where('id', $id)->delete();
-        return response()->json(['success' => true]);
+    }
+
+    /** SMS to the admin when a printed sale is deleted (today's or an earlier day's). Never blocks the delete. */
+    private function notifyPrintedSaleDeleted(object $sale): void
+    {
+        try {
+            $adminPhone = '94702758908';
+            $now = now()->format('Y-m-d H:i');
+            $date = isset($sale->Date) ? substr((string) $sale->Date, 0, 10) : null;
+
+            $messageBody = "❌ PRINTED SALE DELETED\n" .
+                "Time: {$now}\n" .
+                ($date ? "Bill date: {$date}\n" : '') .
+                "Bill: " . ($sale->bill_no ?? 'N/A') . "\n" .
+                "Cust: {$sale->customer_code}\n" .
+                "Item: {$sale->item_code}\n" .
+                "Wt: {$sale->weight}, Pk: {$sale->packs}\n" .
+                "Price: {$sale->price_per_kg}, Tot: {$sale->total}";
+
+            $textLKSMS = new \TextLK\SMS\TextLKSMSMessage();
+            $textLKSMS->recipient($adminPhone)
+                ->message($messageBody)
+                ->senderId(env('TEXTLK_SENDER_ID', 'TextLKDemo'))
+                ->apiKey(env('TEXTLK_API_KEY'))
+                ->send();
+
+            Log::info("Deletion SMS sent for Printed Sale ID: " . $sale->id);
+        } catch (\Throwable $smsEx) {
+            // SMS errors are caught separately so the deletion still happens
+            Log::error("Deletion SMS Failed: " . $smsEx->getMessage());
+        }
     }
 
     /** sales_histories rows with these ids that the user may change (a User only their own). */
@@ -1272,31 +1313,7 @@ private function calculateKuliya($packs): float
                 Salesadjustment::create($adjustmentData + ['type' => 'deleted']);
 
                 // --- B. Send Deleted Notification SMS ---
-                try {
-                    $adminPhone = '94702758908';
-                    $now = now()->format('Y-m-d H:i');
-
-                    $messageBody = "❌ PRINTED SALE DELETED\n" .
-                        "Time: {$now}\n" .
-                        "Bill: " . ($sale->bill_no ?? 'N/A') . "\n" .
-                        "Cust: {$sale->customer_code}\n" .
-                        "Item: {$sale->item_code}\n" .
-                        "Wt: {$sale->weight}, Pk: {$sale->packs}\n" .
-                        "Price: {$sale->price_per_kg}, Tot: {$sale->total}";
-
-                    $textLKSMS = new \TextLK\SMS\TextLKSMSMessage();
-                    $textLKSMS->recipient($adminPhone)
-                        ->message($messageBody)
-                        ->senderId(env('TEXTLK_SENDER_ID', 'TextLKDemo'))
-                        ->apiKey(env('TEXTLK_API_KEY'))
-                        ->send();
-
-                    Log::info("Deletion SMS sent for Printed Sale ID: " . $sale->id);
-
-                } catch (\Exception $smsEx) {
-                    // We catch SMS errors separately so the DB deletion still happens
-                    Log::error("Deletion SMS Failed: " . $smsEx->getMessage());
-                }
+                $this->notifyPrintedSaleDeleted($sale);
             }
 
             // 2. Perform actual deletion and update stock
