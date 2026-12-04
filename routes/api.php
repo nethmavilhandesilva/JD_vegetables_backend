@@ -17,6 +17,7 @@ use App\Http\Controllers\CommissionController;
 use App\Http\Controllers\NewSupplierBillController;
 use App\Http\Controllers\AccountsController;
 use App\Http\Controllers\CustomerChequeController;
+use App\Http\Controllers\KuliyaWorkerController;
 use App\Http\Controllers\ManualLoanController;
 use App\Http\Controllers\SupplierFullReportController;
 use App\Http\Controllers\TtsController;
@@ -55,6 +56,9 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/suppliers/full-report', [SupplierFullReportController::class, 'show']);
     //Kuliya Report
     Route::get('/sales/todays-kuliya', [SalesEntryController::class, 'getTodaysKuliya']);
+    // Today's Bag Cost window: workers + salaries per day
+    Route::get('/kuliya-workers', [KuliyaWorkerController::class, 'index']);
+    Route::put('/kuliya-workers', [KuliyaWorkerController::class, 'save']);
     //fetching sales to table bellow
     Route::get('/sales/all-sales-data', [SalesEntryController::class, 'getAllSales2']);
 
