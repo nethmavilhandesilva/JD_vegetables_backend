@@ -10,8 +10,8 @@ use Illuminate\Validation\Rule;
 
 /**
  * Accounts -> Cheques: a record of customer cheques. Customer balances are not changed.
- * A cheque is entered with its customer, dates and amount; "Cash or Bank" and "Given To" are
- * filled in later from the table (updateStatus), and never changed by the entry form.
+ * A cheque is entered with its customer, dates and amount; its status is set later from the tables
+ * (updateStatus) and never changed by the entry form.
  */
 class CustomerChequeController extends Controller
 {
@@ -41,19 +41,32 @@ class CustomerChequeController extends Controller
         return response()->json($cheque->fresh());
     }
 
-    /** "Cash or Bank" and "Given To" of a cheque, changed in the table. Empty clears them. */
+    /** Status a cheque can have: get cash, deposited to bank, given to someone, then (after a deposit) credited / returned. */
+    private const STATUSES = ['cash', 'bank', 'given', 'credited', 'returned'];
+
+    /**
+     * Status of a cheque, set from the tables. Empty (not chosen) keeps it on the Cheques page,
+     * any other status puts it in the Cheque List. "given" needs the name of the person; credited
+     * and returned are only for a cheque deposited to the bank.
+     */
     public function updateStatus(Request $request, int $id)
     {
         $this->requireTable();
         $cheque = CustomerCheque::findOrFail($id);
         $data = $request->validate([
-            'payment_option' => ['sometimes', 'nullable', Rule::in(['cash', 'bank'])], // get cash / deposit in bank
-            'given_to'       => 'sometimes|nullable|string|max:255',
-        ]);
-        if (array_key_exists('given_to', $data)) {
-            $data['given_to'] = trim((string) $data['given_to']) ?: null;
+            'payment_option' => ['present', 'nullable', Rule::in(self::STATUSES)],
+            'given_to'       => 'nullable|string|max:255|required_if:payment_option,given',
+        ], ['given_to.required_if' => 'Enter the name of the person the cheque was given to.']);
+
+        $status = $data['payment_option'];
+        if (in_array($status, ['credited', 'returned'], true) && !in_array($cheque->payment_option, ['bank', 'credited', 'returned'], true)) {
+            return response()->json(['message' => 'Only a cheque deposited to the bank can be marked credited or returned.'], 422);
         }
-        $cheque->update($data);
+        $changes = ['payment_option' => $status];
+        if ($status === 'given') {
+            $changes['given_to'] = trim($data['given_to']);
+        }
+        $cheque->update($changes);
         return response()->json($cheque->fresh());
     }
 
