@@ -5,6 +5,8 @@ namespace App\Http\Controllers;
 use App\Models\Supplier;
 use Illuminate\Http\Request;
 use App\Models\Sale;
+use App\Models\SalesHistory;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Http\JsonResponse;
 use App\Models\SupplierBillNumber;
@@ -188,16 +190,22 @@ class SupplierController extends Controller
         
         return response()->json($suppliers);
     }
-   public function getSupplierBillStatusSummary()
+   public function getSupplierBillStatusSummary(Request $request)
 {
+    // ?date=YYYY-MM-DD: the bills of that earlier day, from sales_histories
+    $model = $this->salesModel($request);
+    $onDay = fn ($q) => $this->onHistoryDay($q, $request);
+
     // 1. Get all distinct PRINTED bills (where a bill number has been successfully assigned and printed)
-    $printedBills = Sale::select('supplier_code', 'supplier_bill_no')
+    $printedBills = $model::select('supplier_code', 'supplier_bill_no')
+    ->tap($onDay)
     ->where('supplier_bill_printed', 'Y')
     ->whereNotNull('supplier_bill_no') // Essential guard: must have a bill number
     ->groupBy('supplier_code', 'supplier_bill_no')
     ->get();
         
-    $unprintedBills = Sale::select('supplier_code')
+    $unprintedBills = $model::select('supplier_code')
+        ->tap($onDay)
         ->where(function ($query) {
             $query->where('supplier_bill_printed', 'N')
                   ->orWhereNull('supplier_bill_printed'); // Includes records not yet processed
@@ -346,6 +354,8 @@ public function generateFSeriesBill(): JsonResponse
     \Log::info('Validation passed', ['validated' => $validated]);
 
     $ids = $validated['transaction_ids'];
+    // date: printing a bill of that earlier day (records in sales_histories)
+    $model = $this->salesModel($request);
 
     // defer_sms: the page prints first and then calls confirm-print (send SMS) or
     // cancel-print (put the bill back to unprinted). Without it: old behaviour.
@@ -368,11 +378,11 @@ public function generateFSeriesBill(): JsonResponse
         \Log::info('Bill number generated', ['bill_no' => $finalBillNo]);
 
         // 2. Snapshot current data for the public link
-        $salesRecords = $this->dropGramsFromWeights(Sale::whereIn('id', $ids)->get());
+        $salesRecords = $this->dropGramsFromWeights($model::whereIn('id', $ids)->get());
         \Log::info('Sales records fetched', ['count' => $salesRecords->count()]);
 
         // Remember the state before printing so a cancelled print can be undone
-        $previousState = Sale::whereIn('id', $ids)
+        $previousState = $model::whereIn('id', $ids)
             ->get(['id', 'supplier_bill_printed', 'supplier_bill_no'])
             ->map(fn ($sale) => [
                 'id' => $sale->id,
@@ -381,7 +391,7 @@ public function generateFSeriesBill(): JsonResponse
             ])->all();
 
         // 3. Mark records as printed
-        $updated = Sale::whereIn('id', $ids)->update([
+        $updated = $model::whereIn('id', $ids)->update([
             'supplier_bill_no' => $finalBillNo,
             'supplier_bill_printed' => 'Y',
         ]);
@@ -413,6 +423,7 @@ public function generateFSeriesBill(): JsonResponse
                 'bill_no' => $finalBillNo,
                 'bill_number' => $billNumber,
                 'validated' => $validated,
+                'model' => $model,
             ], now()->addHour());
 
             return response()->json(['new_bill_no' => $finalBillNo, 'token' => $token, 'print_token' => $token, 'sms' => 'pending_print']);
@@ -492,8 +503,9 @@ public function cancelPrint(Request $request)
     }
 
     DB::transaction(function () use ($pending, $request) {
+        $model = $pending['model'] ?? Sale::class;
         foreach ($pending['previous'] as $prev) {
-            Sale::where('id', $prev['id'])->update([
+            $model::where('id', $prev['id'])->update([
                 'supplier_bill_printed' => $prev['supplier_bill_printed'] === 'Y' ? 'Y' : 'N',
                 'supplier_bill_no' => $prev['supplier_bill_no'],
             ]);
@@ -592,11 +604,12 @@ private function sendTextLKSMS($data, $billNo, $records, $token)
     /**
      * Get details for a specific bill number
      */
-    public function getUnprintedDetails($supplierCode): JsonResponse
+    public function getUnprintedDetails(Request $request, $supplierCode): JsonResponse
     {
         try {
             // Requirement: Records for the given supplier_code where supplier_bill_printed is 'N' or NULL.
-            $details = Sale::select(
+            // ?date=YYYY-MM-DD: that earlier day's records (sales_histories)
+            $details = $this->salesModel($request)::query()->tap(fn ($q) => $this->onHistoryDay($q, $request))->select($this->detailColumns($request, [
                 'id', 
                 'supplier_code',
                 'customer_code',
@@ -617,7 +630,7 @@ private function sendTextLKSMS($data, $billNo, $records, $token)
                 'supplier_bill_no',
                 'loan_taken',
                 DB::raw('COALESCE(DATE(`Date`), DATE(created_at)) as Date') // the sale's working date (sales.Date)
-            )
+            ]))
             ->where('supplier_code', $supplierCode)
             ->where(function ($query) {
                 $query->where('supplier_bill_printed', 'N')
@@ -685,11 +698,12 @@ private function sendTextLKSMS($data, $billNo, $records, $token)
      * Get details for a specific supplier bill number.
      * This is used when clicking a bill in the 'Printed Bills' section.
      */
-    public function getBillDetails($billNo): JsonResponse
+    public function getBillDetails(Request $request, $billNo): JsonResponse
     {
         try {
             // Requirement: Records with the exact supplier_bill_no and marked 'Y'.
-            $details = Sale::select(
+            // ?date=YYYY-MM-DD: a bill of that earlier day (sales_histories)
+            $details = $this->salesModel($request)::query()->tap(fn ($q) => $this->onHistoryDay($q, $request))->select($this->detailColumns($request, [
                 'id',
                 'supplier_code',
                 'customer_code',
@@ -709,7 +723,7 @@ private function sendTextLKSMS($data, $billNo, $records, $token)
                 'supplier_bill_printed',
                 'supplier_bill_no',
                 DB::raw('COALESCE(DATE(`Date`), DATE(created_at)) as Date') // the sale's working date (sales.Date)
-            )
+            ]))
             ->where('supplier_bill_no', $billNo)
             ->where('supplier_bill_printed', 'Y')
             ->get();
@@ -832,6 +846,40 @@ public function updateBillHire(Request $request, $billNo)
 
         return response()->json(['message' => 'Hire amount saved.', 'bill_no' => $billNo, 'hire_amount' => $hire]);
     }
+
+/**
+ * Supplier Bills page date filter: ?date=YYYY-MM-DD (or "date" in the body) works on that earlier
+ * day's records in sales_histories; without it, on today's sales.
+ */
+private function historyDate(Request $request): ?string
+{
+    $date = (string) $request->input('date', '');
+    return preg_match('/^\d{4}-\d{2}-\d{2}$/', $date) ? $date : null;
+}
+
+private function salesModel(Request $request): string
+{
+    return $this->historyDate($request) ? SalesHistory::class : Sale::class;
+}
+
+/** Limit a query to the chosen earlier day (nothing to do for today's sales). */
+private function onHistoryDay($query, Request $request): void
+{
+    if ($date = $this->historyDate($request)) {
+        $query->whereRaw('DATE(`Date`) = ?', [$date]);
+    }
+}
+
+/** The columns a bill shows; sales_histories may not have every column of sales. */
+private function detailColumns(Request $request, array $columns): array
+{
+    if (!$this->historyDate($request)) {
+        return $columns;
+    }
+    static $have = null;
+    $have ??= array_map('strtolower', Schema::getColumnListing('sales_histories'));
+    return array_values(array_filter($columns, fn ($c) => !is_string($c) || in_array(strtolower($c), $have, true)));
+}
 
 /** Advance and hire a printed supplier bill was printed with (for reprints). */
 public function billCharges($billNo)
@@ -1033,8 +1081,8 @@ public function resendSupplierSMS(Request $request)
     $validated['hire_amount'] = (float) ($validated['hire_amount'] ?? 0);
 
     try {
-        // Fetch the CURRENT sales records for this bill with updated data
-        $salesRecords = $this->dropGramsFromWeights(Sale::whereIn('id', $validated['transaction_ids'])->get());
+        // Fetch the CURRENT sales records for this bill with updated data (date: an earlier day's bill)
+        $salesRecords = $this->dropGramsFromWeights($this->salesModel($request)::whereIn('id', $validated['transaction_ids'])->get());
         
         if ($salesRecords->isEmpty()) {
             return response()->json(['error' => 'No records found'], 404);
