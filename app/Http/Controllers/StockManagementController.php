@@ -50,9 +50,26 @@ class StockManagementController extends Controller
             $rows[$key]['sold_weight'] += (float) $r->sold_weight;
             $rows[$key]['sold_packs'] += (float) $r->sold_packs;
         }
+        // Records added by hand on the page (supplier + item with no sales in this period)
+        foreach ($saved as $key => $s) {
+            if (!isset($rows[$key])) {
+                $rows[$key] = ['supplier_code' => strtoupper(trim($s->supplier_code)), 'item_code' => $s->item_code, 'item_name' => null,
+                               'sold_weight' => 0.0, 'sold_packs' => 0.0, 'manual' => true];
+            }
+        }
+        $missingNames = collect($rows)->filter(fn ($r) => empty($r['item_name']))->pluck('item_code')->unique()->values();
+        if ($missingNames->isNotEmpty() && Schema::hasTable('items')) {
+            $names = DB::table('items')->whereIn('no', $missingNames)->pluck('type', 'no');
+            foreach ($rows as $k => $r) {
+                if (empty($r['item_name'])) {
+                    $rows[$k]['item_name'] = $names[$r['item_code']] ?? null;
+                }
+            }
+        }
+
         $rows = collect($rows)->map(function ($r, $key) use ($saved) {
             $s = $saved->get($key);
-            return array_merge($r, [
+            return array_merge(['manual' => false], $r, [
                 'sold_weight'   => round($r['sold_weight'], 2),
                 'sold_packs'    => round($r['sold_packs'], 2),
                 'bought_weight' => $s && $s->bought_weight !== null ? (float) $s->bought_weight : null,
@@ -73,15 +90,23 @@ class StockManagementController extends Controller
             'to'            => 'nullable|date_format:Y-m-d',
             'supplier_code' => 'required|string|max:50',
             'item_code'     => 'required|string|max:50',
+            // Removes a record added by hand (only its saved values; sales are never touched)
+            'delete'        => 'nullable|boolean',
             'bought_weight' => 'nullable|numeric|min:0|max:9999999999',
             'bought_packs'  => 'nullable|numeric|min:0|max:9999999999',
             'description'   => 'nullable|string|max:2000',
         ]);
         [$from, $to] = $this->period($request);
         $supplier = strtoupper(trim($data['supplier_code']));
+        $itemCode = trim($data['item_code']);
+        if (!empty($data['delete'])) {
+            DB::table('stock_balances')->where('period_from', $from)->where('period_to', $to)
+                ->where('supplier_code', $supplier)->where('item_code', $itemCode)->delete();
+            return response()->json(['ok' => true]);
+        }
 
         DB::table('stock_balances')->updateOrInsert(
-            ['period_from' => $from, 'period_to' => $to, 'supplier_code' => $supplier, 'item_code' => $data['item_code']],
+            ['period_from' => $from, 'period_to' => $to, 'supplier_code' => $supplier, 'item_code' => $itemCode],
             [
                 'bought_weight' => array_key_exists('bought_weight', $data) && $data['bought_weight'] !== null ? round((float) $data['bought_weight'], 2) : null,
                 'bought_packs'  => array_key_exists('bought_packs', $data) && $data['bought_packs'] !== null ? round((float) $data['bought_packs'], 2) : null,
