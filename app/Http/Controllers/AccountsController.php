@@ -4,6 +4,7 @@ namespace App\Http\Controllers;
 
 use App\Models\Sale;
 use App\Models\Worker;
+use App\Services\SupplierSettlements;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
@@ -563,90 +564,88 @@ class AccountsController extends Controller
         return $pending;
     }
 
-    /** Every supplier code in sales and sales history, with the supplier's name and totals of both. */
-    public function suppliers()
+    /**
+     * Every supplier code in sales and sales history, by bill status like the Customers list:
+     * credit = bills still to be paid (bills not printed yet are always open), received = settled bills.
+     */
+    public function suppliers(SupplierSettlements $settlements)
     {
-        $merged = [];
+        $bills = []; // CODE => [bill no ('' = not printed yet) => totals]
+        $inToday = [];
         foreach (self::TABLES as $table => $source) {
             if (!$this->tableExists($table)) {
                 continue;
             }
-            $billNo = $this->col($table, 'supplier_bill_no', 'NULL');
+            $billNo = 'COALESCE(' . $this->col($table, 'supplier_bill_no', 'NULL') . ", '')";
             $rows = DB::table("{$table} as s")
                 ->whereNotNull('s.supplier_code')
                 ->where('s.supplier_code', '<>', '')
                 ->selectRaw('UPPER(TRIM(s.supplier_code)) AS supplier_code')
+                ->selectRaw("{$billNo} AS bill_no")
                 ->selectRaw('COUNT(*) AS records')
-                ->selectRaw("COUNT(DISTINCT CASE WHEN {$billNo} IS NOT NULL AND {$billNo} <> '' THEN {$billNo} END) AS bills")
                 ->selectRaw('SUM(COALESCE(' . $this->col($table, 'SupplierTotal') . ',0)) AS total')
                 ->selectRaw('SUM(' . $this->billKuliyaSql($table) . ' + COALESCE(' . $this->col($table, 'CustomerPackCost') . ',0)) AS bag_cost')
                 ->selectRaw('MAX(' . $this->col($table, 'Date', 'NULL') . ') AS last_date')
-                ->groupBy(DB::raw('UPPER(TRIM(s.supplier_code))'))
+                ->groupBy(DB::raw('UPPER(TRIM(s.supplier_code))'), DB::raw($billNo))
                 ->get();
-
             foreach ($rows as $r) {
-                $m = $merged[$r->supplier_code] ?? [
-                    'supplier_code' => $r->supplier_code, 'records' => 0, 'bills' => 0, 'total' => 0.0, 'bag_cost' => 0.0, 'last_date' => null, 'in_today' => false,
-                    'bill_nos' => [],
-                ];
-
-                $m['records'] += (int) $r->records;
-                $m['bills'] += (int) $r->bills;
-                $m['total'] += (float) $r->total;
-                $m['bag_cost'] += (float) $r->bag_cost;
-                if ($source === 'today') {
-                    $m['in_today'] = true;
-                }
-                if ($r->last_date && (!$m['last_date'] || $r->last_date > $m['last_date'])) {
-                    $m['last_date'] = $r->last_date;
-                }
-                $merged[$r->supplier_code] = $m;
-            }
-
-            // Supplier bill numbers of each supplier (for the advance / hire deducted on them)
-            if ($billNo !== 'NULL') {
-                $pairs = DB::table("{$table} as s")
-                    ->whereNotNull('s.supplier_code')->where('s.supplier_code', '<>', '')
-                    ->whereNotNull('s.supplier_bill_no')->where('s.supplier_bill_no', '<>', '')
-                    ->selectRaw('DISTINCT UPPER(TRIM(s.supplier_code)) AS supplier_code, s.supplier_bill_no AS bill_no')
-                    ->get();
-                foreach ($pairs as $p) {
-                    if (isset($merged[$p->supplier_code])) {
-                        $merged[$p->supplier_code]['bill_nos'][(string) $p->bill_no] = true;
-                    }
-                }
+                $b = $bills[$r->supplier_code][$r->bill_no] ?? ['bill_no' => (string) $r->bill_no, 'records' => 0, 'total' => 0.0, 'bag_cost' => 0.0, 'date' => null];
+                $b['records'] += (int) $r->records;
+                $b['total'] += (float) $r->total;
+                $b['bag_cost'] += (float) $r->bag_cost;
+                $b['date'] = max($b['date'], $r->last_date);
+                $bills[$r->supplier_code][$r->bill_no] = $b;
+                if ($source === 'today') $inToday[$r->supplier_code] = true;
             }
         }
 
         $names = DB::table('suppliers')->get(['code', 'name'])
             ->mapWithKeys(fn ($p) => [strtoupper(trim((string) $p->code)) => $p->name]);
-
         $charges = $this->billCharges();
         $pending = $this->pendingCharges();
+        $payments = $settlements->rows();
+        $none = ['advance' => 0.0, 'hire' => 0.0];
 
-        $rows = collect($merged)->sortKeys()->values()->map(function ($m) use ($names, $charges, $pending) {
-            $name = $names[$m['supplier_code']] ?? null;
-            $advance = $pending[$m['supplier_code']]['advance'] ?? 0.0;
-            $hire = $pending[$m['supplier_code']]['hire'] ?? 0.0;
-            foreach (array_keys($m['bill_nos']) as $bn) {
-                $advance += $charges[(string) $bn]['advance'] ?? 0;
-                $hire += $charges[(string) $bn]['hire'] ?? 0;
-            }
-            return [
-                'advance' => round($advance, 2),
-                'hire' => round($hire, 2),
+        ksort($bills, SORT_STRING);
+        $rows = [];
+        foreach ($bills as $code => $list) {
+            $code = (string) $code; // numeric codes become int array keys in PHP
+            foreach ($list as $no => $b) {
+                // Printed bill: the advance / hire deducted on it; not printed yet: still on the supplier
+                $c = (string) $no !== '' ? ($charges[(string) $no] ?? $none) : ($pending[$code] ?? $none);
+                $list[$no]['advance'] = $c['advance'];
+                $list[$no]['hire'] = $c['hire'];
                 // Same as the printed supplier bill: bag cost (kuliya + bags) is added
-                'bag_cost' => round($m['bag_cost'], 2),
-                'net' => round($m['total'] + $m['bag_cost'] - $advance - $hire, 2),
-                'supplier_code' => (string) $m['supplier_code'],
-                'full_name' => $name && strtoupper($name) !== $m['supplier_code'] ? $name : null,
-                'records' => $m['records'],
-                'bills' => $m['bills'],
-                'total' => round($m['total'], 2),
-                'last_date' => $m['last_date'],
-                'in_today' => $m['in_today'],
+                $list[$no]['net'] = round($b['total'] + $b['bag_cost'] - $c['advance'] - $c['hire'], 2);
+            }
+            [$list, $unused] = $settlements->apply(array_values($list), $payments->get($code, collect()));
+            $sum = function (bool $settled) use ($list, $unused) {
+                $part = collect($list)->where('settled', $settled);
+                if ($part->isEmpty()) return null;
+                return [
+                    'bills' => $part->where('bill_no', '<>', '')->count(),
+                    'unprinted' => $part->where('bill_no', '')->isNotEmpty(),
+                    'records' => $part->sum('records'),
+                    'total' => round($part->sum('total'), 2),
+                    'bag_cost' => round($part->sum('bag_cost'), 2),
+                    'advance' => round($part->sum('advance'), 2),
+                    'hire' => round($part->sum('hire'), 2),
+                    'net' => round($part->sum('net'), 2),
+                    'paid' => round($part->sum('paid'), 2),
+                    // What is still to be paid, after the paid amount not used yet
+                    'balance' => $settled ? 0.0 : round($part->sum('balance') - $unused, 2),
+                    'last_date' => $part->max('date'),
+                ];
+            };
+            $name = $names[$code] ?? null;
+            $rows[] = [
+                'supplier_code' => $code,
+                'full_name' => $name && strtoupper($name) !== $code ? $name : null,
+                'in_today' => $inToday[$code] ?? false,
+                'credit' => $sum(false),
+                'received' => $sum(true),
             ];
-        });
+        }
 
         return response()->json(['suppliers' => $rows]);
     }
@@ -708,7 +707,56 @@ class AccountsController extends Controller
         $supplier = DB::table('suppliers')->whereRaw('UPPER(code) = ?', [strtoupper($code)])
             ->first(['code', 'name', 'telephone_no']);
 
-        return response()->json(['supplier' => $supplier, 'bills' => $bills]);
+        // Paid, balance and payments of each bill
+        $settlements = app(SupplierSettlements::class);
+        [$bills, $unused, $loose] = $settlements->apply($bills->all(), $settlements->rows($code)->get(strtoupper(trim($code)), collect()));
+
+        return response()->json(['supplier' => $supplier, 'bills' => $bills, 'available_credit' => $unused, 'paid_amounts' => $loose]);
+    }
+
+    /**
+     * Record money paid to a supplier, same method as the customer bills.
+     *  - scope bill:  settle `bill_no` (a part payment may also change its balance with `adjustment`)
+     *  - scope total: settle all printed open bills together, oldest first
+     *  - scope none:  a paid amount not given to a bill yet
+     */
+    public function storeSupplierSettlement(Request $request, string $code, SupplierSettlements $settlements)
+    {
+        abort_unless($this->tableExists(SupplierSettlements::TABLE), 500, 'Import database/sql/2026_12_14_supplier_bill_settlements.sql first.');
+        $data = $request->validate([
+            'scope'       => ['required', Rule::in(['bill', 'total', 'none'])],
+            'bill_no'     => 'nullable|required_if:scope,bill|string|max:50',
+            'amount'      => 'nullable|numeric|min:0|max:999999999',
+            'credit_used' => 'nullable|numeric|min:0|max:999999999',
+            'paid_date'   => 'required|date',
+            'note'        => 'nullable|string|max:255',
+            'closes_bill' => 'nullable|boolean',
+            'adjustment'  => 'nullable|numeric|between:-999999999,999999999',
+        ]);
+        $money = fn ($key) => round((float) ($data[$key] ?? 0), 2);
+        $note = trim((string) ($data['note'] ?? '')) ?: null;
+
+        DB::transaction(function () use ($data, $code, $settlements, $money, $note) {
+            if ($data['scope'] === 'none') {
+                $settlements->keep($code, $money('amount'), $data['paid_date'], $note);
+                return;
+            }
+            $now = $this->supplierBills($code)->getData(true);
+            $settlements->pay($code, $now['bills'], (float) $now['available_credit'], $data['scope'] === 'bill' ? $data['bill_no'] : null,
+                $money('amount'), $money('credit_used'), !empty($data['closes_bill']),
+                $data['scope'] === 'bill' ? $money('adjustment') : 0.0, $data['paid_date'], $note);
+        });
+
+        return response()->json(['saved' => true], 201);
+    }
+
+    /** Remove a supplier payment entered by mistake (a total payment is removed from all its bills). */
+    public function destroySupplierSettlement(int $id, SupplierSettlements $settlements)
+    {
+        if ($this->tableExists(SupplierSettlements::TABLE)) {
+            $settlements->remove($id);
+        }
+        return response()->json(['deleted' => true]);
     }
 
     /**

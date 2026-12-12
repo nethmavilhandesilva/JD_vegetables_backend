@@ -87,6 +87,8 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::delete('/accounts/supplier-loan-settlements/{id}', [ManualLoanController::class, 'destroySupplierPayment']);
     Route::get('/accounts/suppliers', [AccountsController::class, 'suppliers']);
     Route::get('/accounts/suppliers/{code}', [AccountsController::class, 'supplierBills']);
+    Route::post('/accounts/suppliers/{code}/settlements', [AccountsController::class, 'storeSupplierSettlement']);
+    Route::delete('/accounts/supplier-settlements/{id}', [AccountsController::class, 'destroySupplierSettlement']);
     Route::put('/accounts/supplier-lines', [AccountsController::class, 'updateSupplierLines']);
     Route::get('/accounts/cheques', [CustomerChequeController::class, 'index']);
     Route::post('/accounts/cheques', [CustomerChequeController::class, 'store']);
