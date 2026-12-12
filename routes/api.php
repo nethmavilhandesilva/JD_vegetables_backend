@@ -59,7 +59,9 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/sales/todays-kuliya', [SalesEntryController::class, 'getTodaysKuliya']);
     // Today's Bag Cost window: workers + salaries per day
     Route::get('/kuliya-workers', [KuliyaWorkerController::class, 'index']);
-    Route::put('/kuliya-workers', [KuliyaWorkerController::class, 'save']);
+    Route::post('/kuliya-workers', [KuliyaWorkerController::class, 'store']);
+    Route::put('/kuliya-workers/{id}', [KuliyaWorkerController::class, 'update']);
+    Route::delete('/kuliya-workers/{id}', [KuliyaWorkerController::class, 'destroy']);
     // Stock Management (bottom bar): sold per supplier + item, goods bought typed by hand, balance note
     Route::get('/stock-management', [StockManagementController::class, 'index']);
     Route::put('/stock-management', [StockManagementController::class, 'save']);

@@ -8,57 +8,81 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 
 /**
- * Today's Bag Cost window (Master Files): the workers who share the day's bag cost (kuliya), with
- * each one's salary, saved per day. A day with no list yet starts from the last saved day's names.
+ * Today's Bag Cost window (Master Files): the workers paid from the bag cost (kuliya). Each record is
+ * a date, a worker name and an amount, added, changed and deleted one by one.
  */
 class KuliyaWorkerController extends Controller
 {
-    /** GET /kuliya-workers?date=YYYY-MM-DD (default: the working date) */
+    /** GET /kuliya-workers?month=YYYY-MM (default: month of the working date): the month's records, newest first */
     public function index(Request $request)
     {
         $this->requireTable();
         $date = $this->dateOf($request);
-        $workers = $this->workersOn($date);
-        $copiedFrom = null;
-        if ($workers->isEmpty()) {
-            $last = DB::table('kuliya_workers')->where('work_date', '<', $date)->max('work_date');
-            if ($last) {
-                $copiedFrom = substr((string) $last, 0, 10);
-                $workers = $this->workersOn($copiedFrom); // names (and salaries) to start from, not saved yet
-            }
+        $month = (string) $request->input('month', '');
+        if (!preg_match('/^\d{4}-(0[1-9]|1[0-2])$/', $month)) {
+            $month = substr($date, 0, 7);
         }
-        return response()->json(['date' => $date, 'workers' => $workers, 'copied_from' => $copiedFrom]);
+        $records = DB::table('kuliya_workers')
+            ->whereBetween('work_date', [$month . '-01', date('Y-m-t', strtotime($month . '-01'))])
+            ->orderByDesc('work_date')->orderBy('sort_order')->orderBy('id')->get()
+            ->map(fn ($w) => $this->row($w));
+
+        // Names offered while typing: used here before, and the Workers list of Accounts
+        $names = DB::table('kuliya_workers')->distinct()->pluck('name');
+        if (Schema::hasTable('workers')) {
+            $names = $names->concat(DB::table('workers')->pluck('name'));
+        }
+        $names = $names->map(fn ($n) => trim((string) $n))->filter()->unique(fn ($n) => mb_strtoupper($n))->sort()->values();
+
+        return response()->json(['date' => $date, 'month' => $month, 'records' => $records,
+            'workers' => $this->workersOn($date), 'names' => $names]);
     }
 
-    /** PUT /kuliya-workers { date, workers: [{ name, salary }] }: replaces that day's list */
-    public function save(Request $request)
+    /** POST /kuliya-workers { date, name, salary } */
+    public function store(Request $request)
     {
         $this->requireTable();
+        $data = $this->validated($request);
+        $next = (int) DB::table('kuliya_workers')->where('work_date', $data['work_date'])->max('sort_order') + 1;
+        $id = DB::table('kuliya_workers')->insertGetId($data + ['sort_order' => $next, 'created_at' => now(), 'updated_at' => now()]);
+        return response()->json($this->row(DB::table('kuliya_workers')->find($id)), 201);
+    }
+
+    /** PUT /kuliya-workers/{id} { date, name, salary } */
+    public function update(Request $request, int $id)
+    {
+        $this->requireTable();
+        $data = $this->validated($request);
+        abort_unless(DB::table('kuliya_workers')->where('id', $id)->exists(), 404, 'This record was already deleted.');
+        DB::table('kuliya_workers')->where('id', $id)->update($data + ['updated_at' => now()]);
+        return response()->json($this->row(DB::table('kuliya_workers')->find($id)));
+    }
+
+    /** DELETE /kuliya-workers/{id} */
+    public function destroy(int $id)
+    {
+        $this->requireTable();
+        DB::table('kuliya_workers')->where('id', $id)->delete();
+        return response()->json(['deleted' => true]);
+    }
+
+    private function validated(Request $request): array
+    {
         $data = $request->validate([
-            'date'              => 'nullable|date_format:Y-m-d',
-            'workers'           => 'present|array|max:100',
-            'workers.*.name'    => 'required|string|max:100',
-            'workers.*.salary'  => 'required|numeric|min:0|max:99999999',
+            'date'   => 'required|date_format:Y-m-d',
+            'name'   => 'required|string|max:100',
+            'salary' => 'required|numeric|min:0|max:99999999',
         ], [
-            'workers.*.name.required'   => 'Enter the name of every worker (or remove the empty row).',
-            'workers.*.salary.required' => 'Enter the salary of every worker.',
+            'date.required'   => 'Enter the date.',
+            'name.required'   => 'Enter the worker name.',
+            'salary.required' => 'Enter the amount.',
         ]);
-        $date = $this->dateOf($request);
-        DB::transaction(function () use ($data, $date) {
-            DB::table('kuliya_workers')->where('work_date', $date)->delete();
-            $rows = collect($data['workers'])->values()->map(fn ($w, $i) => [
-                'work_date'  => $date,
-                'name'       => trim($w['name']),
-                'salary'     => round((float) $w['salary'], 2),
-                'sort_order' => $i,
-                'created_at' => now(),
-                'updated_at' => now(),
-            ])->all();
-            if ($rows) {
-                DB::table('kuliya_workers')->insert($rows);
-            }
-        });
-        return response()->json(['date' => $date, 'workers' => $this->workersOn($date), 'copied_from' => null]);
+        return ['work_date' => $data['date'], 'name' => trim($data['name']), 'salary' => round((float) $data['salary'], 2)];
+    }
+
+    private function row(object $w): array
+    {
+        return ['id' => $w->id, 'date' => substr((string) $w->work_date, 0, 10), 'name' => $w->name, 'salary' => (float) $w->salary];
     }
 
     private function workersOn(string $date)
