@@ -58,6 +58,33 @@ class SalesEntryController extends Controller
         }
     }
 
+    /**
+     * Earlier days that still have unprinted bills, for the red days of the date filter.
+     * GET /sales/unprinted-dates?type=customer|supplier. Counts what the Unprinted side list shows:
+     * customers on Billing (a User only their own records), suppliers on Supplier Bills.
+     */
+    public function unprintedDates(Request $request): JsonResponse
+    {
+        $type = $request->validate(['type' => 'required|in:customer,supplier'])['type'];
+        $query = DB::table('sales_histories')->whereNotNull('Date');
+        if ($type === 'supplier') {
+            $query->whereNotNull('supplier_code')
+                ->where(fn ($q) => $q->whereNull('supplier_bill_printed')->orWhere('supplier_bill_printed', 'N'));
+        } else {
+            $query->where(fn ($q) => $q->whereNull('bill_printed')->orWhere('bill_printed', '<>', 'Y'));
+            $user = auth()->user();
+            if ($user && $user->role === 'User' && Schema::hasColumn('sales_histories', 'UniqueCode')) {
+                $query->where('UniqueCode', $user->user_id);
+            }
+        }
+        $dates = $query->selectRaw("substr(`Date`, 1, 10) AS d, COUNT(DISTINCT {$type}_code) AS bills")
+            ->groupBy('d')->orderBy('d')->get()
+            ->filter(fn ($r) => $r->bills > 0)
+            ->map(fn ($r) => ['date' => $r->d, 'bills' => (int) $r->bills])->values();
+
+        return response()->json(['dates' => $dates]);
+    }
+
     public function index(Request $request): JsonResponse
     {
         try {

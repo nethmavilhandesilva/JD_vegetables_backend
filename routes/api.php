@@ -191,6 +191,7 @@ Route::middleware('auth:sanctum')->group(function () {
     // SALES
     Route::get('/sales', [SalesEntryController::class, 'index']);
     Route::get('/sales/history', [SalesEntryController::class, 'historyByDate']);
+    Route::get('/sales/unprinted-dates', [SalesEntryController::class, 'unprintedDates']);
     Route::put('/sales/history/{id}', [SalesEntryController::class, 'updateHistory'])->whereNumber('id');
     Route::post('/sales/history', [SalesEntryController::class, 'storeHistory']);
     Route::post('/sales/history/hold', [SalesEntryController::class, 'holdHistory']);
