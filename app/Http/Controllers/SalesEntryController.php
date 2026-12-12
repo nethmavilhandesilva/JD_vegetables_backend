@@ -2,7 +2,7 @@
 
 namespace App\Http\Controllers;
 
-use App\Mail\DayEndWeightReportMail;
+use App\Services\DailyReport;
 use App\Models\GrnEntry;
 use App\Models\Supplier;
 use App\Models\Sale;
@@ -1493,16 +1493,44 @@ private function calculateKuliya($packs): float
             'sale' => $sale->fresh() // .fresh() ensures you return the latest DB state
         ]);
     }
+    private function reportMessage(?string $error): string
+    {
+        return $error === null ? ' Daily report emailed.' : " Daily report NOT emailed: {$error}";
+    }
+
+    /** POST /sales/day-report-email { date }: sends the daily report of a day again. Moves nothing. */
+    public function emailDayReport(Request $request, DailyReport $reports)
+    {
+        $date = $request->validate(['date' => 'required|date_format:Y-m-d'])['date'];
+        $report = $reports->build($date);
+        if ($reports->isEmpty($report)) {
+            return response()->json(['message' => "Nothing is recorded for {$date}."], 404);
+        }
+        if ($error = $reports->send($report)) {
+            return response()->json(['message' => "Report not sent: {$error}"], 500);
+        }
+        return response()->json(['message' => "Daily report of {$date} emailed."]);
+    }
+
     public function processDay(Request $request)
     {
-        $recipientEmail = 'nethmavilhan@gmail.com';
-
         // ✅ Use selected date from frontend
         $processLogDate = $request->input('date') ?? now()->toDateString();
 
         // ✅ Get last stored date from settings.value (ONLY for adjustments)
         $lastSetting = \App\Models\Setting::where('key', 'last_day_started_date')->first();
         $adjustmentDate = $lastSetting ? $lastSetting->value : $processLogDate;
+
+        // The owner's daily report is read before anything is moved or cleared. A problem with it
+        // never stops the day end.
+        $reports = app(DailyReport::class);
+        $report = $reportError = null;
+        try {
+            $report = $reports->build($reports->salesDay(), true, $processLogDate);
+        } catch (\Throwable $e) {
+            Log::error('Day end: daily report not made: ' . $e->getMessage(), ['line' => $e->getFile() . ':' . $e->getLine()]);
+            $reportError = 'the report could not be made';
+        }
 
         // 1️⃣ Fetch Current Sales
         $allSales = Sale::all();
@@ -1521,9 +1549,11 @@ private function calculateKuliya($packs): float
             }
             if ($nsbMoved > 0 && $nsbError === null) {
                 \App\Models\Setting::updateOrCreate(['key' => 'last_day_started_date'], ['value' => $processLogDate]);
+                $reportError = $report ? $reports->send($report) : $reportError;
                 return response()->json([
                     'success' => true,
-                    'message' => "No sales today. {$nsbMoved} new supplier bill(s) moved to history.",
+                    'message' => "No sales today. {$nsbMoved} new supplier bill(s) moved to history." . $this->reportMessage($reportError),
+                    'email_sent' => $reportError === null,
                     'new_supplier_bills_moved' => $nsbMoved,
                 ]);
             }
@@ -1533,11 +1563,6 @@ private function calculateKuliya($packs): float
                 'new_supplier_bills_moved' => $nsbMoved,
             ], 404);
         }
-
-        // 2️⃣ Fetch Adjustments using PREVIOUS stored date
-        $adjustments = Salesadjustment::whereDate('Date', $adjustmentDate)
-            ->orderBy('created_at', 'desc')
-            ->get();
 
         // advance_created_date is a text column that can hold non-date values,
         // so match the date prefix instead of DATE() which errors in strict mode
@@ -1549,72 +1574,6 @@ private function calculateKuliya($packs): float
                 'advance_amount' => 0,
                 'advance_created_date' => null
             ]);
-
-        // 3️⃣ Summarize Sales
-        $summarizedSales = Sale::selectRaw("
-        item_code, item_name,
-        SUM(packs) AS packs,
-        SUM(weight) AS weight,
-        SUM(total) AS total
-    ")
-            ->groupBy('item_code', 'item_name')
-            ->orderBy('item_name', 'asc')
-            ->get();
-
-        // Add pack_due
-        $summarizedSales = $summarizedSales->map(function ($sale) {
-            $item = \App\Models\Item::where('no', $sale->item_code)->first();
-            $sale->pack_due = $item ? $item->pack_due : 0;
-            return $sale;
-        });
-
-        // 4️⃣ Group Sales by Customer → Bill
-        $groupedSales = $allSales->groupBy('customer_code')->map(function ($customerSales) {
-            return $customerSales->groupBy('bill_no');
-        });
-
-        // 5️⃣ Supplier Report
-        $supplierReport = \App\Models\Sale::select([
-            'supplier_code',
-            'customer_code',
-            'item_code',
-            'item_name',
-            'SupplierWeight',
-            'SupplierPricePerKg',
-            'SupplierTotal',
-            'SupplierPackCost',
-            'SupplierPackLabour',
-            'profit',
-            'supplier_bill_printed',
-            'supplier_bill_no',
-            'Date'
-        ])
-            ->orderBy('Date', 'desc')
-            ->get()
-            ->groupBy('supplier_code');
-
-        // Totals
-        $totals = $summarizedSales->reduce(function ($acc, $sale) {
-            $acc['total_weight'] += (float) $sale->weight;
-            $acc['total_net_total'] += ((float) $sale->total - ((float) $sale->packs * (float) $sale->pack_due));
-            return $acc;
-        }, [
-            'total_weight' => 0.0,
-            'total_net_total' => 0.0
-        ]);
-
-        // Email Data
-        $reportData = [
-            'processLogDate' => $processLogDate,
-            'adjustmentDate' => $adjustmentDate,
-            'totalRecordsMoved' => $totalRecordsToMove,
-            'sales' => $summarizedSales,
-            'raw_sales' => $allSales,
-            'grouped_sales' => $groupedSales,
-            'adjustments' => $adjustments,
-            'supplier_report' => $supplierReport,
-            'totals' => $totals,
-        ];
 
         // History tables for New Supplier Bills: created here if the deploy's migrate did not
         // (table creation must happen before the transaction starts)
@@ -1678,17 +1637,14 @@ private function calculateKuliya($packs): float
 
             \DB::commit();
 
-            // Send Email
-            try {
-                \Mail::to($recipientEmail)->send(new DayEndWeightReportMail($reportData));
-            } catch (\Exception $e) {
-                \Log::error("Mail Error: " . $e->getMessage());
-            }
+            // The day end is saved at this point: an email problem is reported, not an error
+            $reportError = $report ? $reports->send($report) : $reportError;
 
             return response()->json([
                 'success' => true,
-                'message' => "Process complete. Reports emailed. {$nsbMoved} new supplier bill(s) moved to history."
-                    . ($nsbError ? " New supplier bills NOT moved: {$nsbError}" : ''),
+                'message' => "Process complete. {$nsbMoved} new supplier bill(s) moved to history."
+                    . ($nsbError ? " New supplier bills NOT moved: {$nsbError}" : '') . $this->reportMessage($reportError),
+                'email_sent' => $reportError === null,
                 'new_supplier_bills_moved' => $nsbMoved,
                 'adjustment_date_used' => $adjustmentDate,
                 'saved_date' => $processLogDate

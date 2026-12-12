@@ -224,6 +224,7 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/suppliers/{supplierCode}/unprinted-details2', [SupplierController::class, 'getUnprintedDetails2']);
     //Day Process
     Route::post('/sales/process-day', [SalesEntryController::class, 'processDay']);
+    Route::post('/sales/day-report-email', [SalesEntryController::class, 'emailDayReport']);
 
     //loan section
     Route::get('/customers-loans/detailed-report', [CustomersLoanController::class, 'detailedReport']);
