@@ -172,6 +172,22 @@ class AccountsController extends Controller
      */
     public function customers()
     {
+        return response()->json(['customers' => $this->customerRows(), 'current_month' => $this->workingMonth()]);
+    }
+
+    /** One customer's loan balance, the same figure as the Balance column of the Customers list. */
+    public function customerBalance(string $code)
+    {
+        $row = $this->customerRows($code)[0] ?? null;
+        return response()->json([
+            'customer_code' => strtoupper(trim($code)),
+            'balance' => (float) ($row['credit']['balance'] ?? 0),
+        ]);
+    }
+
+    /** Rows of the Customers list: every customer, or only $only. */
+    private function customerRows(?string $only = null): array
+    {
         $bills = []; // CODE => [billKey => [...]]
         $info = [];  // CODE => sales_name, in_today, unprinted_records
         foreach (self::TABLES as $table => $source) {
@@ -182,6 +198,7 @@ class AccountsController extends Controller
             $rows = DB::table("{$table} as s")
                 ->whereNotNull('s.customer_code')
                 ->where('s.customer_code', '<>', '')
+                ->when($only !== null, fn ($q) => $q->whereRaw('UPPER(TRIM(s.customer_code)) = ?', [strtoupper(trim($only))]))
                 ->selectRaw('UPPER(TRIM(s.customer_code)) AS customer_code')
                 ->selectRaw("{$date} AS bill_date, s.bill_no")
                 ->selectRaw('MAX(' . $this->col($table, 'customer_name', 'NULL') . ') AS sales_name')
@@ -217,12 +234,12 @@ class AccountsController extends Controller
         }
 
         // Loans typed in by hand count as bills of the customer
-        foreach ($this->manualLoans() as $l) {
+        foreach ($this->manualLoans($only) as $l) {
             $bills[$l->customer_code][$l->bill_key] = ['key' => $l->bill_key, 'date' => $l->loan_date, 'total' => $l->amount];
             $info[$l->customer_code] = $info[$l->customer_code] ?? ['sales_name' => null, 'in_today' => false, 'unprinted_records' => 0];
         }
 
-        $settlements = $this->settlementRows();
+        $settlements = $this->settlementRows($only);
         $paid = [];   // CODE|billKey => received
         $adjusted = []; // CODE|billKey => balance changed by hand
         $closed = []; // CODE|billKey => true
@@ -230,7 +247,7 @@ class AccountsController extends Controller
         $billReceivedOn = []; // CODE|billKey => last received date
 
         // Customer bills made on the New Supplier Bills page; money paid with the bill counts as received
-        foreach ($this->pageCustomerBills() as $b) {
+        foreach ($this->pageCustomerBills($only) as $b) {
             $bills[$b->customer_code][$b->bill_key] = ['key' => $b->bill_key, 'date' => $b->bill_date, 'total' => $b->total];
             $info[$b->customer_code] = $info[$b->customer_code] ?? ['sales_name' => $b->customer_name, 'in_today' => false, 'unprinted_records' => 0];
             if ($b->prepaid > 0) {
@@ -316,7 +333,7 @@ class AccountsController extends Controller
             ];
         }
 
-        return response()->json(['customers' => $rows, 'current_month' => $this->workingMonth()]);
+        return $rows;
     }
 
     /** Add a bill to its month. $value: the balance (credit) or the money received (received). */

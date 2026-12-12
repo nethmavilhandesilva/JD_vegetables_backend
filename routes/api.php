@@ -69,12 +69,14 @@ Route::middleware('auth:sanctum')->group(function () {
     // ACCOUNTS (bottom bar): customers / suppliers from the sales table, workers data entry
     Route::get('/accounts/customers', [AccountsController::class, 'customers']);
     Route::get('/accounts/customers/{code}', [AccountsController::class, 'customerBills']);
+    Route::get('/accounts/customer-balance/{code}', [AccountsController::class, 'customerBalance']);
     Route::post('/accounts/customers/{code}/settlements', [AccountsController::class, 'storeSettlement']);
     Route::delete('/accounts/customer-settlements/{id}', [AccountsController::class, 'destroySettlement']);
     // Loans typed in by hand (old customer loans / supplier loans) and their payments
     Route::get('/accounts/customer-loans', [ManualLoanController::class, 'customerLoans']);
     Route::post('/accounts/customer-loans', [ManualLoanController::class, 'storeCustomerLoan']);
     Route::post('/accounts/customer-loans/{id}/settlements', [ManualLoanController::class, 'settleCustomerLoan']);
+    Route::put('/accounts/customer-loans/{id}', [ManualLoanController::class, 'updateCustomerLoan']);
     Route::delete('/accounts/customer-loans/{id}', [ManualLoanController::class, 'destroyCustomerLoan']);
     Route::get('/accounts/supplier-loans', [ManualLoanController::class, 'supplierLoans']);
     Route::post('/accounts/supplier-loans', [ManualLoanController::class, 'storeSupplierLoan']);

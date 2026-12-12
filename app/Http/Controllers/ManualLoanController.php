@@ -42,13 +42,15 @@ class ManualLoanController extends Controller
             'amount'          => 'required|numeric|gt:0',
             'received_amount' => 'nullable|numeric|min:0|lte:amount',
             'note'            => 'nullable|string|max:255',
+            'worker_name'     => 'nullable|string|max:100',
         ], ['received_amount.lte' => 'The received amount cannot be more than the loan amount.']);
         $this->requireCustomerTables();
+        $worker = $this->workerColumn($data);
 
         $code = strtoupper(trim($data['customer_code']));
         $date = substr($data['loan_date'], 0, 10);
-        $id = DB::transaction(function () use ($data, $code, $date) {
-            $id = DB::table('customer_manual_loans')->insertGetId([
+        $id = DB::transaction(function () use ($data, $code, $date, $worker) {
+            $id = DB::table('customer_manual_loans')->insertGetId($worker + [
                 'customer_code' => $code,
                 'loan_date'     => $date,
                 'ref_no'        => trim((string) ($data['ref_no'] ?? '')) ?: null,
@@ -66,6 +68,39 @@ class ManualLoanController extends Controller
         });
 
         return response()->json(['id' => $id, 'customer_code' => $code], 201);
+    }
+
+    /** Change a customer loan (date, ref no, worker, amount). Money already received for it is kept. */
+    public function updateCustomerLoan(Request $request, int $id)
+    {
+        $data = $request->validate([
+            'loan_date'   => 'required|date',
+            'ref_no'      => 'nullable|string|max:50',
+            'worker_name' => 'nullable|string|max:100',
+            'amount'      => 'required|numeric|gt:0',
+        ]);
+        $this->requireCustomerTables();
+        $worker = $this->workerColumn($data);
+
+        DB::transaction(function () use ($data, $id, $worker) {
+            $loan = DB::table('customer_manual_loans')->where('id', $id)->lockForUpdate()->first();
+            abort_if(!$loan, 404, 'Loan not found.');
+            $payments = DB::table('customer_bill_settlements')->where('bill_key', 'loan|' . $id);
+            $amount = round((float) $data['amount'], 2);
+            $received = round((float) (clone $payments)->sum('amount'), 2);
+            if ($amount < $received) {
+                throw ValidationException::withMessages(['amount' => 'Rs. ' . number_format($received, 2) . ' is already received for this loan. The amount cannot be less.']);
+            }
+            $date = substr($data['loan_date'], 0, 10);
+            $ref = trim((string) ($data['ref_no'] ?? '')) ?: null;
+            DB::table('customer_manual_loans')->where('id', $id)
+                ->update($worker + ['loan_date' => $date, 'ref_no' => $ref, 'amount' => $amount, 'updated_at' => now()]);
+            // A settled loan made bigger has a balance again
+            $reopen = $amount > round((float) $loan->amount, 2) ? ['closes_bill' => 0] : [];
+            $payments->update($reopen + ['bill_no' => $ref, 'bill_date' => $date]);
+        });
+
+        return response()->json(['saved' => true]);
     }
 
     public function settleCustomerLoan(Request $request, int $id)
@@ -93,6 +128,17 @@ class ManualLoanController extends Controller
             DB::table('customer_manual_loans')->where('id', $id)->delete();
         });
         return response()->json(['deleted' => true]);
+    }
+
+    /** worker_name to save; nothing while the column is missing, unless a name was typed. */
+    private function workerColumn(array $data): array
+    {
+        $name = trim((string) ($data['worker_name'] ?? '')) ?: null;
+        if (!Schema::hasColumn('customer_manual_loans', 'worker_name')) {
+            abort_if($name !== null, 500, 'Import database/sql/2026_12_13_customer_loan_worker_name.sql first.');
+            return [];
+        }
+        return array_key_exists('worker_name', $data) ? ['worker_name' => $name] : [];
     }
 
     private function insertCustomerPayment(object $loan, $amount, string $date, ?string $note, bool $closes): void
