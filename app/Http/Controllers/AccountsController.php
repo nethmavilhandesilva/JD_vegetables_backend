@@ -205,6 +205,12 @@ class AccountsController extends Controller
                 $key = ($r->bill_no !== null && $r->bill_no !== '') ? $day . '|' . $r->bill_no : 'unprinted';
                 $bill = $bills[$code][$key] ?? ['key' => $key, 'date' => $day ?: null, 'total' => 0.0, 'cash' => $key !== 'unprinted'];
                 $bill['total'] += (float) $r->total;
+                if ($key === 'unprinted') {
+                    // Unprinted records of all days are one bill: keep each month's part of it
+                    $m = substr($day, 0, 7);
+                    $bill['parts'][$m]['total'] = ($bill['parts'][$m]['total'] ?? 0.0) + (float) $r->total;
+                    $bill['parts'][$m]['date'] = max($bill['parts'][$m]['date'] ?? '', $day);
+                }
                 $bill['cash'] = $bill['cash'] && (int) $r->all_cash === 1;
                 $bills[$code][$key] = $bill;
             }
@@ -221,6 +227,7 @@ class AccountsController extends Controller
         $adjusted = []; // CODE|billKey => balance changed by hand
         $closed = []; // CODE|billKey => true
         $lastReceived = [];
+        $billReceivedOn = []; // CODE|billKey => last received date
 
         // Customer bills made on the New Supplier Bills page; money paid with the bill counts as received
         foreach ($this->pageCustomerBills() as $b) {
@@ -237,6 +244,7 @@ class AccountsController extends Controller
             $adjusted[$k] = ($adjusted[$k] ?? 0) + $r->adjustment;
             if ($r->closes_bill) $closed[$k] = true;
             $d = substr((string) $r->received_date, 0, 10);
+            $billReceivedOn[$k] = max($billReceivedOn[$k] ?? '', $d);
             if (!isset($lastReceived[$r->customer_code]) || $d > $lastReceived[$r->customer_code]) $lastReceived[$r->customer_code] = $d;
         }
         $credit = $this->availableCredit($settlements);
@@ -249,6 +257,7 @@ class AccountsController extends Controller
         foreach ($bills as $code => $list) {
             $open = ['bills' => 0, 'total' => 0.0, 'balance' => 0.0, 'last_date' => null];
             $done = ['bills' => 0, 'total' => 0.0, 'received' => 0.0, 'last_date' => null];
+            $months = []; // 'YYYY-MM' of the bill date => ['credit' => [...], 'received' => [...]]
             foreach ($list as $key => $b) {
                 $k = $code . '|' . $key;
                 $received = $paid[$k] ?? 0.0;
@@ -260,7 +269,16 @@ class AccountsController extends Controller
                 $adjust = !empty($b['cash']) ? 0.0 : ($adjusted[$k] ?? 0.0);
                 $settled = $key !== 'unprinted' && $b['total'] > 0
                     && (!empty($closed[$k]) || $received + $adjust >= round($b['total'], 2) - 0.009);
-                $grp = $settled ? 'done' : 'open';
+                if ($settled) {
+                    $this->addToMonth($months, 'received', $b['date'], 1, $b['total'], $received,
+                        $billReceivedOn[$k] ?? (!empty($b['cash']) ? $b['date'] : null));
+                } elseif ($key === 'unprinted') {
+                    foreach ($b['parts'] as $part) {
+                        $this->addToMonth($months, 'credit', $part['date'], 0, $part['total'], $part['total']);
+                    }
+                } else {
+                    $this->addToMonth($months, 'credit', $b['date'], 1, $b['total'], $b['total'] - $received - $adjust);
+                }
                 if ($settled) {
                     $done['bills']++;
                     $done['total'] += $b['total'];
@@ -275,6 +293,7 @@ class AccountsController extends Controller
             }
             $available = $credit[$code] ?? 0.0;
             $rows[] = [
+                'months' => $this->finishMonths($months, $available),
                 'customer_code' => (string) $code, // numeric codes (e.g. 113) become int array keys in PHP
                 'full_name' => $names[$code] ?? ($info[$code]['sales_name'] ?? null),
                 'in_today' => $info[$code]['in_today'] ?? false,
@@ -297,7 +316,58 @@ class AccountsController extends Controller
             ];
         }
 
-        return response()->json(['customers' => $rows]);
+        return response()->json(['customers' => $rows, 'current_month' => $this->workingMonth()]);
+    }
+
+    /** Add a bill to its month. $value: the balance (credit) or the money received (received). */
+    private function addToMonth(array &$months, string $kind, ?string $date, int $bills, float $total, float $value, ?string $receivedOn = null): void
+    {
+        $m = substr((string) $date, 0, 7);
+        $g = $months[$m][$kind] ?? ['bills' => 0, 'total' => 0.0, 'value' => 0.0, 'last_date' => null, 'last_received' => null];
+        $g['bills'] += $bills;
+        $g['total'] += $total;
+        $g['value'] += $value;
+        $g['last_date'] = max($g['last_date'], $date ?: null);
+        $g['last_received'] = max($g['last_received'], $receivedOn);
+        $months[$m][$kind] = $g;
+    }
+
+    /**
+     * Months of one customer, oldest first, for the month folders of the Customers list. The received
+     * amount not given to a bill yet is taken off the oldest open months first (anything over goes
+     * to the newest), so the months add up to the customer's balance.
+     */
+    private function finishMonths(array $months, float $available): array
+    {
+        ksort($months);
+        $openMonths = array_keys(array_filter($months, fn ($g) => isset($g['credit'])));
+        $newest = end($openMonths);
+        $rows = [];
+        foreach ($months as $m => $g) {
+            $row = ['month' => (string) $m, 'credit' => null, 'received' => null];
+            if (isset($g['credit'])) {
+                $use = $m === $newest ? $available : min($available, max(0.0, $g['credit']['value']));
+                $available -= $use;
+                if ($g['credit']['bills'] > 0 || $g['credit']['total'] > 0.009) {
+                    $row['credit'] = ['bills' => $g['credit']['bills'], 'total' => round($g['credit']['total'], 2),
+                        'balance' => round($g['credit']['value'] - $use, 2), 'last_date' => $g['credit']['last_date']];
+                }
+            }
+            if (isset($g['received'])) {
+                $row['received'] = ['bills' => $g['received']['bills'], 'total' => round($g['received']['total'], 2),
+                    'received' => round($g['received']['value'], 2), 'last_date' => $g['received']['last_date'],
+                    'last_received' => $g['received']['last_received']];
+            }
+            if ($row['credit'] || $row['received']) $rows[] = $row;
+        }
+        return $rows;
+    }
+
+    /** 'YYYY-MM' of the working date (settings), otherwise of today. */
+    private function workingMonth(): string
+    {
+        $day = Schema::hasTable('settings') ? (string) DB::table('settings')->value('value') : '';
+        return preg_match('/^\d{4}-\d{2}-\d{2}/', $day) ? substr($day, 0, 7) : now()->format('Y-m');
     }
 
     /** All sales lines of one customer from sales and sales history (grouped into bills on screen). */
