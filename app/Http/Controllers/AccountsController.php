@@ -85,6 +85,8 @@ class AccountsController extends Controller
             $r->amount = (float) $r->amount;
             $r->closes_bill = (bool) ($r->closes_bill ?? false);
             $r->from_credit = (bool) ($r->from_credit ?? false);
+            // Balance changed by hand: taken off the bill balance (negative = added), not money received
+            $r->adjustment = (float) ($r->adjustment ?? 0);
             return $r;
         });
     }
@@ -216,6 +218,7 @@ class AccountsController extends Controller
 
         $settlements = $this->settlementRows();
         $paid = [];   // CODE|billKey => received
+        $adjusted = []; // CODE|billKey => balance changed by hand
         $closed = []; // CODE|billKey => true
         $lastReceived = [];
 
@@ -231,6 +234,7 @@ class AccountsController extends Controller
             if ($r->bill_key === null || $r->bill_key === '') continue;
             $k = $r->customer_code . '|' . $r->bill_key;
             $paid[$k] = ($paid[$k] ?? 0) + $r->amount;
+            $adjusted[$k] = ($adjusted[$k] ?? 0) + $r->adjustment;
             if ($r->closes_bill) $closed[$k] = true;
             $d = substr((string) $r->received_date, 0, 10);
             if (!isset($lastReceived[$r->customer_code]) || $d > $lastReceived[$r->customer_code]) $lastReceived[$r->customer_code] = $d;
@@ -253,8 +257,9 @@ class AccountsController extends Controller
                     $received = max($received, $b['total']);
                     if ($b['date'] > ($lastReceived[$code] ?? '')) $lastReceived[$code] = $b['date'];
                 }
+                $adjust = !empty($b['cash']) ? 0.0 : ($adjusted[$k] ?? 0.0);
                 $settled = $key !== 'unprinted' && $b['total'] > 0
-                    && (!empty($closed[$k]) || $received >= round($b['total'], 2) - 0.009);
+                    && (!empty($closed[$k]) || $received + $adjust >= round($b['total'], 2) - 0.009);
                 $grp = $settled ? 'done' : 'open';
                 if ($settled) {
                     $done['bills']++;
@@ -264,7 +269,7 @@ class AccountsController extends Controller
                 } else {
                     if ($key !== 'unprinted') $open['bills']++;
                     $open['total'] += $b['total'];
-                    $open['balance'] += $b['total'] - $received;
+                    $open['balance'] += $b['total'] - $received - $adjust;
                     if ($b['date'] && (!$open['last_date'] || $b['date'] > $open['last_date'])) $open['last_date'] = $b['date'];
                 }
             }
@@ -340,6 +345,8 @@ class AccountsController extends Controller
      *  - bill_key empty: a received amount not given to a bill yet (used later when settling)
      *  - bill_key set:   settle that bill with `amount` (cash now) + `credit_used` (from the
      *                    customer's received amount); closes_bill = settled even if less than the total
+     *  - adjustment:     the bill balance was changed by hand: this much is taken off it (negative =
+     *                    added) without counting as money received; may be sent without an amount
      */
     public function storeSettlement(Request $request, string $code)
     {
@@ -355,22 +362,27 @@ class AccountsController extends Controller
             'received_date' => 'required|date',
             'note'          => 'nullable|string|max:255',
             'closes_bill'   => 'nullable|boolean',
+            'adjustment'    => 'nullable|numeric|between:-999999999,999999999',
         ]);
         $code = strtoupper(trim($code));
         $amount = round((float) ($data['amount'] ?? 0), 2);
         $creditUsed = round((float) ($data['credit_used'] ?? 0), 2);
         $billKey = trim((string) ($data['bill_key'] ?? '')) ?: null;
+        $adjustment = $billKey ? round((float) ($data['adjustment'] ?? 0), 2) : 0.0;
         $cols = array_map('strtolower', Schema::getColumnListing('customer_bill_settlements'));
         $hasFlags = in_array('closes_bill', $cols, true) && in_array('from_credit', $cols, true);
 
         if (!$billKey && $amount <= 0) {
             return response()->json(['message' => 'Enter the amount received.'], 422);
         }
-        if ($billKey && $amount + $creditUsed <= 0) {
+        if ($billKey && $amount + $creditUsed <= 0 && $adjustment == 0) {
             return response()->json(['message' => 'Enter the amount received.'], 422);
         }
         if (($creditUsed > 0 || !empty($data['closes_bill']) || !$billKey) && !$hasFlags) {
             return response()->json(['message' => 'Import database/sql/2026_11_26_customer_bill_settlements_flags.sql first.'], 500);
+        }
+        if ($adjustment != 0 && !in_array('adjustment', $cols, true)) {
+            return response()->json(['message' => 'Import database/sql/2026_12_12_customer_settlement_adjustment.sql first.'], 500);
         }
         if ($creditUsed > 0) {
             $available = $this->availableCredit($this->settlementRows($code))[$code] ?? 0.0;
@@ -391,7 +403,7 @@ class AccountsController extends Controller
         ];
         // Only the last row of a settlement closes the bill
         $closes = $billKey && !empty($data['closes_bill']);
-        $ids = DB::transaction(function () use ($base, $amount, $creditUsed, $closes, $hasFlags) {
+        $ids = DB::transaction(function () use ($base, $amount, $creditUsed, $closes, $hasFlags, $adjustment) {
             $ids = [];
             if ($creditUsed > 0) {
                 $ids[] = DB::table('customer_bill_settlements')->insertGetId(array_merge($base, [
@@ -399,9 +411,12 @@ class AccountsController extends Controller
                     'note' => trim(($base['note'] ? $base['note'] . ' · ' : '') . 'from received amount'),
                 ]));
             }
-            if ($amount > 0) {
+            if ($amount > 0 || ($creditUsed <= 0 && $adjustment != 0)) {
                 $ids[] = DB::table('customer_bill_settlements')->insertGetId($base + ['amount' => $amount]
                     + ($hasFlags ? ['from_credit' => 0, 'closes_bill' => $closes ? 1 : 0] : []));
+            }
+            if ($adjustment != 0) {
+                DB::table('customer_bill_settlements')->where('id', end($ids))->update(['adjustment' => $adjustment]);
             }
             return $ids;
         });

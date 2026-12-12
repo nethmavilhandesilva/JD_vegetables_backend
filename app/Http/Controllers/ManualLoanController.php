@@ -222,7 +222,8 @@ class ManualLoanController extends Controller
     /** Refuse payments on a settled loan or above its balance. Returns whether this payment closes the loan. */
     private function checkPayment(object $loan, $payments, string $closesColumn, array $data): bool
     {
-        $balance = round((float) $loan->amount - (float) $payments->sum('amount'), 2);
+        // adjustment: balance changed by hand in Accounts (customer loans only)
+        $balance = round((float) $loan->amount - (float) $payments->sum('amount') - (float) $payments->sum('adjustment'), 2);
         if ($balance <= 0 || $payments->contains(fn ($p) => (bool) $p->{$closesColumn})) {
             throw ValidationException::withMessages(['amount' => 'This loan is already settled.']);
         }
@@ -238,7 +239,8 @@ class ManualLoanController extends Controller
         $code = strtoupper(trim((string) $code));
         $amount = round((float) $loan->amount, 2);
         $received = round((float) $payments->sum('amount'), 2);
-        $settled = $received >= $amount || $payments->contains(fn ($p) => (bool) $p->{$closesColumn});
+        $adjusted = round((float) $payments->sum('adjustment'), 2); // balance changed by hand in Accounts
+        $settled = $received + $adjusted >= $amount || $payments->contains(fn ($p) => (bool) $p->{$closesColumn});
 
         return [
             'id'       => $loan->id,
@@ -248,7 +250,7 @@ class ManualLoanController extends Controller
             'bill_no'  => $billNo,
             'amount'   => $amount,
             'received' => $received,
-            'balance'  => $settled ? 0.0 : round($amount - $received, 2),
+            'balance'  => $settled ? 0.0 : round($amount - $received - $adjusted, 2),
             'short'    => $settled ? max(0.0, round($amount - $received, 2)) : 0.0, // closed with less than the loan
             'settled'  => $settled,
             'payments' => $payments->map(fn ($p) => [
