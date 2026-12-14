@@ -78,6 +78,7 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/accounts/customer-loans', [ManualLoanController::class, 'customerLoans']);
     Route::post('/accounts/customer-loans', [ManualLoanController::class, 'storeCustomerLoan']);
     Route::post('/accounts/customer-loans/{id}/settlements', [ManualLoanController::class, 'settleCustomerLoan']);
+    Route::put('/accounts/customer-loans/source', [ManualLoanController::class, 'setCustomerLoanSource']);
     Route::put('/accounts/customer-loans/{id}', [ManualLoanController::class, 'updateCustomerLoan']);
     Route::delete('/accounts/customer-loans/{id}', [ManualLoanController::class, 'destroyCustomerLoan']);
     Route::get('/accounts/supplier-loans', [ManualLoanController::class, 'supplierLoans']);

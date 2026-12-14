@@ -28,7 +28,8 @@ class ManualLoanController extends Controller
             ->mapWithKeys(fn ($c) => [strtoupper(trim((string) $c->short_name)) => $c->name]);
 
         $loans = DB::table('customer_manual_loans')->orderByDesc('loan_date')->orderByDesc('id')->get()
-            ->map(fn ($l) => $this->loanRow($l, $l->customer_code, $l->ref_no, $names, $payments->get('loan|' . $l->id, collect()), 'closes_bill'));
+            ->map(fn ($l) => $this->loanRow($l, $l->customer_code, $l->ref_no, $names, $payments->get('loan|' . $l->id, collect()), 'closes_bill')
+                + ['source' => $l->source ?? null]);
 
         return response()->json(['loans' => $loans, 'codes' => $this->codes($names)]);
     }
@@ -43,9 +44,13 @@ class ManualLoanController extends Controller
             'received_amount' => 'nullable|numeric|min:0|lte:amount',
             'note'            => 'nullable|string|max:255',
             'worker_name'     => 'nullable|string|max:100',
+            'source'          => 'nullable|in:page,accounts', // where it was typed in
         ], ['received_amount.lte' => 'The received amount cannot be more than the loan amount.']);
         $this->requireCustomerTables();
         $worker = $this->workerColumn($data);
+        if (!empty($data['source']) && Schema::hasColumn('customer_manual_loans', 'source')) {
+            $worker['source'] = $data['source'];
+        }
 
         $code = strtoupper(trim($data['customer_code']));
         $date = substr($data['loan_date'], 0, 10);
@@ -68,6 +73,21 @@ class ManualLoanController extends Controller
         });
 
         return response()->json(['id' => $id, 'customer_code' => $code], 201);
+    }
+
+    /** Older loans with no known origin: say which belong to the Old Customer Loans page. Known ones are not changed. */
+    public function setCustomerLoanSource(Request $request)
+    {
+        $data = $request->validate([
+            'ids'    => 'required|array|min:1',
+            'ids.*'  => 'integer',
+            'source' => 'required|in:page,accounts',
+        ]);
+        $this->requireCustomerTables();
+        abort_unless(Schema::hasColumn('customer_manual_loans', 'source'), 500, 'Import database/sql/2026_12_14_customer_loan_source.sql first.');
+        $changed = DB::table('customer_manual_loans')->whereIn('id', $data['ids'])->whereNull('source')->update(['source' => $data['source']]);
+
+        return response()->json(['changed' => $changed]);
     }
 
     /** Change a customer loan (date, ref no, worker, amount). Money already received for it is kept. */
