@@ -46,11 +46,8 @@ class SalesEntryController extends Controller
     {
         $data = $request->validate(['date' => 'required|date_format:Y-m-d']);
         try {
-            $currentUser = auth()->user();
+            // Every user sees every record (not only the ones saved with their own login)
             $query = \App\Models\SalesHistory::query()->whereRaw('DATE(`Date`) = ?', [$data['date']]);
-            if ($currentUser && $currentUser->role === 'User' && \Illuminate\Support\Facades\Schema::hasColumn('sales_histories', 'UniqueCode')) {
-                $query->where('UniqueCode', $currentUser->user_id);
-            }
             return response()->json(['date' => $data['date'], 'sales' => $query->orderBy('id')->get()]);
         } catch (\Throwable $e) {
             Log::error('SalesEntryController@historyByDate FAILED', ['message' => $e->getMessage()]);
@@ -61,7 +58,7 @@ class SalesEntryController extends Controller
     /**
      * Earlier days that still have unprinted bills, for the red days of the date filter.
      * GET /sales/unprinted-dates?type=customer|supplier. Counts what the Unprinted side list shows:
-     * customers on Billing (a User only their own records), suppliers on Supplier Bills.
+     * customers on Billing (every user's records), suppliers on Supplier Bills.
      */
     public function unprintedDates(Request $request): JsonResponse
     {
@@ -72,10 +69,6 @@ class SalesEntryController extends Controller
                 ->where(fn ($q) => $q->whereNull('supplier_bill_printed')->orWhere('supplier_bill_printed', 'N'));
         } else {
             $query->where(fn ($q) => $q->whereNull('bill_printed')->orWhere('bill_printed', '<>', 'Y'));
-            $user = auth()->user();
-            if ($user && $user->role === 'User' && Schema::hasColumn('sales_histories', 'UniqueCode')) {
-                $query->where('UniqueCode', $user->user_id);
-            }
         }
         $dates = $query->selectRaw("substr(`Date`, 1, 10) AS d, COUNT(DISTINCT {$type}_code) AS bills")
             ->groupBy('d')->orderBy('d')->get()
@@ -94,12 +87,8 @@ class SalesEntryController extends Controller
                 return response()->json(['error' => 'Unauthorized'], 401);
             }
 
+            // Every user sees every record (not only the ones saved with their own login)
             $query = Sale::query();
-
-            // 🔐 Apply filter ONLY for role = User
-            if ($currentUser->role === 'User') {
-                $query->where('UniqueCode', $currentUser->user_id);
-            }
 
             // Version = row count + highest id + latest change. Inserts, edits and deletes
             // all move it. For a few seconds after any change the full list is always sent,
@@ -977,11 +966,6 @@ class SalesEntryController extends Controller
         if (!$row) {
             return response()->json(['success' => false, 'message' => 'Record not found in sales history.'], 404);
         }
-        $currentUser = auth()->user();
-        if ($currentUser && $currentUser->role === 'User' && property_exists($row, 'UniqueCode') && $row->UniqueCode !== null
-            && (string) $row->UniqueCode !== (string) $currentUser->user_id) {
-            return response()->json(['success' => false, 'message' => 'You can only edit your own records.'], 403);
-        }
 
         try {
             $item = Item::where('no', $data['item_code'])->first();
@@ -1238,15 +1222,11 @@ class SalesEntryController extends Controller
         }
     }
 
-    /** sales_histories rows with these ids that the user may change (a User only their own). */
+    /** sales_histories rows with these ids (any user's records). */
     private function ownHistoryRows(array $ids, bool $lock = false)
     {
         $query = DB::table('sales_histories')->whereIn('id', $ids);
         if ($lock) $query->lockForUpdate();
-        $user = auth()->user();
-        if ($user && $user->role === 'User' && Schema::hasColumn('sales_histories', 'UniqueCode')) {
-            $query->where(fn ($q) => $q->whereNull('UniqueCode')->orWhere('UniqueCode', $user->user_id));
-        }
         return $query->get();
     }
 
@@ -1884,12 +1864,7 @@ private function calculateKuliya($packs): float
                 return response()->json(['error' => 'Unauthorized'], 401);
             }
 
-            $query = Sale::query();
-
-            // Filter by user role if needed
-            if ($currentUser->role === 'User') {
-                $query->where('UniqueCode', $currentUser->user_id);
-            }
+            $query = Sale::query(); // every user's records
 
             $allSales = $query->orderBy('created_at', 'desc')->get();
 
