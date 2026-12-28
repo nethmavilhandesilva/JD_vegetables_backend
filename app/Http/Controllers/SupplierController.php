@@ -1315,11 +1315,15 @@ public function updateSupplierValues(Request $request)
 
 public function bulkUpdateSupplier(Request $request)
 {
+    // source=history: the records belong to an earlier day (sales_histories)
+    $isHistory = $request->input('source') === 'history';
+
     $validated = $request->validate([
         'transaction_ids' => 'required|array',
-        'transaction_ids.*' => 'exists:sales,id',
+        'transaction_ids.*' => $isHistory ? 'exists:sales_histories,id' : 'exists:sales,id',
         'supplier_code'   => 'nullable|string',
-        'customer_code'   => 'nullable|string'
+        'customer_code'   => 'nullable|string',
+        'source'          => 'nullable|in:today,history',
     ]);
 
     if (!$request->filled('supplier_code') && !$request->filled('customer_code')) {
@@ -1337,6 +1341,37 @@ public function bulkUpdateSupplier(Request $request)
 
         if ($request->filled('customer_code')) {
             $updateData['customer_code'] = strtoupper($validated['customer_code']);
+        }
+
+        if ($isHistory) {
+            $updatedCount = DB::transaction(function () use ($validated, $updateData) {
+                $count = 0;
+                foreach (SalesHistory::whereIn('id', $validated['transaction_ids'])->lockForUpdate()->get() as $row) {
+                    $row->fill($updateData);
+                    // A new supplier can fall under a different commission rule:
+                    // recompute the supplier side exactly like Sale::applyCommission().
+                    if (isset($updateData['supplier_code'])) {
+                        $price = (float) ($row->price_per_kg ?? 0);
+                        $commission = \App\Models\Commission::amountFor($row->item_code, $row->supplier_code, $price);
+                        $supplierPrice = abs($price - $commission);
+                        $supplierTotal = (float) ($row->SupplierWeight ?? $row->weight ?? 0) * $supplierPrice;
+                        $row->commission_amount = $commission;
+                        $row->SupplierPricePerKg = $supplierPrice;
+                        $row->SupplierTotal = $supplierTotal;
+                        $row->profit = (float) ($row->total ?? 0) - $supplierTotal;
+                    }
+                    if ($row->isDirty()) {
+                        $row->save();
+                    }
+                    $count++;
+                }
+                return $count;
+            });
+
+            return response()->json([
+                'message' => 'ගනුදෙනු ' . $updatedCount . ' ක් යාවත්කාලීන කරන ලදී.',
+                'updated_count' => $updatedCount
+            ], 200);
         }
 
         // Mass update all IDs sent from React
