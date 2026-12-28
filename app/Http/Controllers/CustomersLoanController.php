@@ -60,18 +60,29 @@ class CustomersLoanController extends Controller
      */
     private function fetchTodayLoans($date)
     {
+        return $this->fetchLoans($date, $date);
+    }
+
+    /**
+     * Loans between two dates (Date column, inclusive); no dates = all records.
+     */
+    private function fetchLoans($start = null, $end = null)
+    {
         // Start the query to fetch loans with related customers
         $query = IncomeExpenses::with('customer')
-            ->whereDate('Date', $date)
             ->where('loan_type', '!=', 'returns');
+        if ($start) {
+            $query->whereRaw('DATE(`Date`) BETWEEN ? AND ?', [$start, $end ?? $start]);
+        }
 
         // Execute the query
-        $loans = $query->orderBy('created_at', 'desc')->get();
+        $loans = $query->orderBy('Date', 'desc')->orderBy('created_at', 'desc')->orderBy('id', 'desc')->get();
 
         // Format loans for the frontend table
         return $loans->map(function ($loan) {
             return [
                 'id' => $loan->id, // Use IncomeExpenses ID for Edit/Delete
+                'date' => $loan->Date ? substr((string) $loan->Date, 0, 10) : ($loan->created_at ? $loan->created_at->toDateString() : null),
                 'customer_id' => $loan->customer_id,
                 'loan_type' => $loan->loan_type,
                 'description' => $loan->description,
@@ -110,13 +121,28 @@ class CustomersLoanController extends Controller
             $date = $request->query('date');
         }
 
-        $loans = $this->fetchTodayLoans($date);
+        $isDay = fn ($v) => is_string($v) && preg_match('/^\d{4}-\d{2}-\d{2}$/', $v);
+        $start = $isDay($request->query('start_date')) ? $request->query('start_date') : null;
+        $end = $isDay($request->query('end_date')) ? $request->query('end_date') : null;
+
+        if ($start || $end || $request->boolean('all')) {
+            // ?all=1: every record, newest first; ?start_date=&end_date= limits it to a range
+            if ($start && $end && $start > $end) {
+                [$start, $end] = [$end, $start];
+            }
+            $loans = $this->fetchLoans($start ?? $end, $end ?? $start);
+            $date = null;
+        } else {
+            $loans = $this->fetchTodayLoans($date);
+        }
 
         return response()->json([
             'grnCodes' => $grnCodes,
             'loans' => $loans,
             'settingDate' => $settingDate,
             'date' => $date,
+            'start_date' => $start ?? $end,
+            'end_date' => $end ?? $start,
         ]);
     }
 
