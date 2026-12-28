@@ -15,13 +15,13 @@ use Illuminate\Validation\Rule;
  */
 class CustomerChequeController extends Controller
 {
-    /** Every cheque, earliest cheque date first, and the customer codes offered while typing. */
+    /** Every cheque, latest cheque date first, and the customer codes offered while typing. */
     public function index()
     {
         $this->requireTable();
 
         return response()->json([
-            'cheques' => CustomerCheque::orderBy('cheque_date')->orderBy('id')->get(),
+            'cheques' => CustomerCheque::orderByDesc('cheque_date')->orderByDesc('id')->get(),
             'customers' => DB::table('customers')->whereNotNull('short_name')->where('short_name', '<>', '')
                 ->orderBy('short_name')->get(['short_name', 'name']),
         ]);
@@ -47,7 +47,8 @@ class CustomerChequeController extends Controller
     /**
      * Status of a cheque, set from the tables. Empty (not chosen) keeps it on the Cheques page,
      * any other status puts it in the Cheque List. "given" needs the name of the person; credited
-     * and returned are only for a cheque deposited to the bank.
+     * and returned are for a cheque deposited to the bank or given to someone. A given cheque keeps
+     * the person's name when it is credited / returned (the list shows both); other statuses clear it.
      */
     public function updateStatus(Request $request, int $id)
     {
@@ -59,12 +60,16 @@ class CustomerChequeController extends Controller
         ], ['given_to.required_if' => 'Enter the name of the person the cheque was given to.']);
 
         $status = $data['payment_option'];
-        if (in_array($status, ['credited', 'returned'], true) && !in_array($cheque->payment_option, ['bank', 'credited', 'returned'], true)) {
-            return response()->json(['message' => 'Only a cheque deposited to the bank can be marked credited or returned.'], 422);
+        $from = $cheque->payment_option;
+        if (in_array($status, ['credited', 'returned'], true) && !in_array($from, ['bank', 'given', 'credited', 'returned'], true)) {
+            return response()->json(['message' => 'Only a cheque deposited to the bank or given to someone can be marked credited or returned.'], 422);
         }
         $changes = ['payment_option' => $status];
         if ($status === 'given') {
             $changes['given_to'] = trim($data['given_to']);
+        } elseif (!in_array($status, ['credited', 'returned'], true) || $from === 'bank') {
+            // Not chosen / cash / bank, or credited after a bank deposit: no one was given the cheque
+            $changes['given_to'] = null;
         }
         $cheque->update($changes);
         return response()->json($cheque->fresh());
