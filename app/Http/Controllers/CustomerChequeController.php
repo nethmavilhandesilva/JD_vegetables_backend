@@ -61,11 +61,13 @@ class CustomerChequeController extends Controller
 
         $status = $data['payment_option'];
         $from = $cheque->payment_option;
-        if (in_array($status, ['credited', 'returned'], true) && !in_array($from, ['bank', 'given', 'credited', 'returned'], true)) {
+        // Given to someone and credited / returned in one step (Cheques page): the name comes with it
+        $givenNow = in_array($status, ['credited', 'returned'], true) && trim((string) ($data['given_to'] ?? '')) !== '';
+        if (in_array($status, ['credited', 'returned'], true) && !$givenNow && !in_array($from, ['bank', 'given', 'credited', 'returned'], true)) {
             return response()->json(['message' => 'Only a cheque deposited to the bank or given to someone can be marked credited or returned.'], 422);
         }
         $changes = ['payment_option' => $status];
-        if ($status === 'given') {
+        if ($status === 'given' || $givenNow) {
             $changes['given_to'] = trim($data['given_to']);
         } elseif (!in_array($status, ['credited', 'returned'], true) || $from === 'bank') {
             // Not chosen / cash / bank, or credited after a bank deposit: no one was given the cheque
