@@ -451,9 +451,18 @@ class AccountsController extends Controller
             'note'          => 'nullable|string|max:255',
             'closes_bill'   => 'nullable|boolean',
             'adjustment'    => 'nullable|numeric|between:-999999999,999999999',
-        ]);
+            // How the new money came: cash, cheque (also added to Accounts -> Cheques) or bank
+            'payment_method' => 'nullable|in:cash,cheque,bank',
+            'cheque_date'   => 'nullable|date_format:Y-m-d|required_if:payment_method,cheque',
+        ], ['cheque_date.required_if' => 'Enter the cheque date.']);
         $code = strtoupper(trim($code));
         $amount = round((float) ($data['amount'] ?? 0), 2);
+        $method = $data['payment_method'] ?? null;
+        $makeCheque = $method === 'cheque' && $amount > 0;
+        if ($makeCheque && (!Schema::hasTable('customer_cheques')
+            || !collect(Schema::getColumns('customer_cheques'))->whereIn('name', ['payment_option', 'given_to'])->every(fn ($c) => $c['nullable']))) {
+            return response()->json(['message' => 'Import the customer cheques SQL files first (2026_11_30_customer_cheques.sql, 2026_12_02_cheques_optional_columns.sql).'], 500);
+        }
         $creditUsed = round((float) ($data['credit_used'] ?? 0), 2);
         $billKey = trim((string) ($data['bill_key'] ?? '')) ?: null;
         $adjustment = $billKey ? round((float) ($data['adjustment'] ?? 0), 2) : 0.0;
@@ -491,7 +500,18 @@ class AccountsController extends Controller
         ];
         // Only the last row of a settlement closes the bill
         $closes = $billKey && !empty($data['closes_bill']);
-        $ids = DB::transaction(function () use ($base, $amount, $creditUsed, $closes, $hasFlags, $adjustment) {
+        // The method is written on the row of the new money (e.g. "Cheque 2027-01-07 · note")
+        $methodNote = match ($method) {
+            'cheque' => 'Cheque ' . ($data['cheque_date'] ?? ''),
+            'bank'   => 'Bank',
+            'cash'   => 'Cash',
+            default  => null,
+        };
+        $newMoneyNote = $methodNote
+            ? mb_substr(trim($methodNote . ($base['note'] ? ' · ' . $base['note'] : '')), 0, 255)
+            : $base['note'];
+        $chequeId = null;
+        $ids = DB::transaction(function () use ($base, $amount, $creditUsed, $closes, $hasFlags, $adjustment, $newMoneyNote, $makeCheque, $data, $code, &$chequeId) {
             $ids = [];
             if ($creditUsed > 0) {
                 $ids[] = DB::table('customer_bill_settlements')->insertGetId(array_merge($base, [
@@ -500,8 +520,17 @@ class AccountsController extends Controller
                 ]));
             }
             if ($amount > 0 || ($creditUsed <= 0 && $adjustment != 0)) {
-                $ids[] = DB::table('customer_bill_settlements')->insertGetId($base + ['amount' => $amount]
+                $ids[] = DB::table('customer_bill_settlements')->insertGetId(array_merge($base, ['note' => $newMoneyNote, 'amount' => $amount])
                     + ($hasFlags ? ['from_credit' => 0, 'closes_bill' => $closes ? 1 : 0] : []));
+            }
+            if ($makeCheque) {
+                // Shown in Accounts -> Cheques (status not chosen yet)
+                $chequeId = \App\Models\CustomerCheque::create([
+                    'customer_code' => $code,
+                    'received_date' => $base['received_date'],
+                    'cheque_date'   => $data['cheque_date'],
+                    'amount'        => $amount,
+                ])->id;
             }
             if ($adjustment != 0) {
                 DB::table('customer_bill_settlements')->where('id', end($ids))->update(['adjustment' => $adjustment]);
@@ -509,7 +538,7 @@ class AccountsController extends Controller
             return $ids;
         });
 
-        return response()->json(['ids' => $ids], 201);
+        return response()->json(['ids' => $ids, 'cheque_id' => $chequeId], 201);
     }
 
     /** Remove a settlement entered by mistake. */
