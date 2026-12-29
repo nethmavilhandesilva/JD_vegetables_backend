@@ -66,7 +66,9 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/stock-management', [StockManagementController::class, 'index']);
     Route::put('/stock-management', [StockManagementController::class, 'save']);
     Route::get('/stock-balances', [StockManagementController::class, 'balances']);
-    Route::put('/stock-balances', [StockManagementController::class, 'saveBalance']);
+    Route::post('/stock-balances/allocations', [StockManagementController::class, 'storeAllocation']);
+    Route::put('/stock-balances/allocations/{id}', [StockManagementController::class, 'updateAllocation'])->whereNumber('id');
+    Route::delete('/stock-balances/allocations/{id}', [StockManagementController::class, 'destroyAllocation'])->whereNumber('id');
     //fetching sales to table bellow
     Route::get('/sales/all-sales-data', [SalesEntryController::class, 'getAllSales2']);
 

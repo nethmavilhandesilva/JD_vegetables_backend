@@ -17,7 +17,7 @@ use Illuminate\Support\Facades\Schema;
  */
 class StockManagementController extends Controller
 {
-    /** Columns typed on the Stock Balances page (where the remaining stock is sold). */
+    /** Typed for each part of a balance on the Stock Balances page (where the remaining stock is sold). */
     private const SHOP_COLUMNS = ['shop_name', 'bill_received_name', 'supplier_gave'];
 
     /** GET /stock-management?from=YYYY-MM-DD&to=YYYY-MM-DD */
@@ -78,116 +78,171 @@ class StockManagementController extends Controller
 
         return collect($rows)->map(function ($r, $key) use ($saved) {
             $s = $saved->get($key);
-            $row = array_merge(['manual' => false], $r, [
+            return array_merge(['manual' => false], $r, [
                 'sold_weight'   => round($r['sold_weight'], 2),
                 'sold_packs'    => round($r['sold_packs'], 2),
                 'bought_weight' => $s && $s->bought_weight !== null ? (float) $s->bought_weight : null,
                 'bought_packs'  => $s && $s->bought_packs !== null ? (float) $s->bought_packs : null,
                 'description'   => $s->description ?? null,
             ]);
-            foreach (self::SHOP_COLUMNS as $c) {
-                $row[$c] = $s->{$c} ?? null;
-            }
-            return $row;
         })->sortBy([['supplier_code', 'asc'], ['item_code', 'asc']])->values();
     }
 
     /**
      * Stock Balances page (bottom bar): the supplier + item rows of Stock Management with stock
-     * left over (Balance = BP - SP above 0; BP is the sold packs until it is typed), with the shop
-     * the balance is sold in, who received the bill and what the supplier gave.
+     * left over (Balance = BP - SP above 0; BP is the sold packs until it is typed). A balance can
+     * go to several shops: each part (allocation) has a quantity, shop, who received the bill and
+     * what the supplier gave.
      * GET /stock-balances?from=YYYY-MM-DD&to=YYYY-MM-DD
      */
     public function balances(Request $request)
     {
         $this->requireTable();
         [$from, $to, $isRange] = $this->period($request);
-        $rows = $this->rows($from, $to, $isRange)->map(function ($r) {
+        $parts = $this->hasAllocations()
+            ? DB::table('stock_balance_allocations')->where('period_from', $from)->where('period_to', $to)->orderBy('id')->get()
+                ->groupBy(fn ($a) => strtoupper(trim($a->supplier_code)) . '|' . $a->item_code)
+            : collect();
+        $rows = $this->balanceRows($from, $to, $isRange)->map(function ($r) use ($parts) {
+            $list = $parts->get($r['supplier_code'] . '|' . $r['item_code'], collect())->map(fn ($a) => $this->partJson($a))->values();
+            $r['allocations'] = $list;
+            $r['allocated'] = round($list->sum(fn ($a) => (float) ($a['quantity'] ?? 0)), 2);
+            return $r;
+        });
+
+        return response()->json([
+            'from' => $from, 'to' => $to, 'range' => $isRange, 'rows' => $rows,
+            'can_save' => $this->hasAllocations(),
+        ]);
+    }
+
+    /** POST /stock-balances/allocations { from, to, supplier_code, item_code, quantity, shop_name, bill_received_name, supplier_gave } */
+    public function storeAllocation(Request $request)
+    {
+        $this->requireAllocations();
+        $data = $this->validatedPart($request, true);
+        [$from, $to, $isRange] = $this->period($request);
+        $supplier = strtoupper(trim($data['supplier_code']));
+        $item = trim($data['item_code']);
+        $this->checkQuantity($from, $to, $isRange, $supplier, $item, $data['quantity'] ?? null, null);
+
+        $id = DB::table('stock_balance_allocations')->insertGetId([
+            'period_from' => $from, 'period_to' => $to, 'supplier_code' => $supplier, 'item_code' => $item,
+        ] + $this->partValues($data) + ['created_at' => now(), 'updated_at' => now()]);
+        return response()->json($this->partJson(DB::table('stock_balance_allocations')->find($id)), 201);
+    }
+
+    /** PUT /stock-balances/allocations/{id} { quantity, shop_name, bill_received_name, supplier_gave } */
+    public function updateAllocation(Request $request, int $id)
+    {
+        $this->requireAllocations();
+        $part = DB::table('stock_balance_allocations')->find($id);
+        abort_unless($part, 404, 'This part was not found.');
+        $data = $this->validatedPart($request, false);
+        $from = substr((string) $part->period_from, 0, 10);
+        $to = substr((string) $part->period_to, 0, 10);
+        $this->checkQuantity($from, $to, $this->storedIsRange($from, $to), strtoupper(trim($part->supplier_code)), $part->item_code, $data['quantity'] ?? null, $id);
+
+        DB::table('stock_balance_allocations')->where('id', $id)->update($this->partValues($data) + ['updated_at' => now()]);
+        return response()->json($this->partJson(DB::table('stock_balance_allocations')->find($id)));
+    }
+
+    /** DELETE /stock-balances/allocations/{id} */
+    public function destroyAllocation(int $id)
+    {
+        $this->requireAllocations();
+        DB::table('stock_balance_allocations')->where('id', $id)->delete();
+        return response()->json(['deleted' => true]);
+    }
+
+    /** Stock Management rows with stock left (quantity = BP - SP above 0). */
+    private function balanceRows(string $from, string $to, bool $isRange)
+    {
+        return $this->rows($from, $to, $isRange)->map(function ($r) {
             $bought = $r['bought_packs'] ?? ($r['sold_packs'] > 0 ? $r['sold_packs'] : null);
             $r['quantity'] = $bought === null ? null : round($bought - $r['sold_packs'], 2);
             return $r;
         })->filter(fn ($r) => $r['quantity'] !== null && $r['quantity'] > 0.004)->values();
-
-        return response()->json([
-            'from' => $from, 'to' => $to, 'range' => $isRange, 'rows' => $rows,
-            'can_save' => $this->hasShopColumns(),
-        ]);
     }
 
-    /** PUT /stock-balances { from, to, supplier_code, item_code, shop_name, bill_received_name, supplier_gave } */
-    public function saveBalance(Request $request)
+    /** The parts of one balance together may not be more than the balance. */
+    private function checkQuantity(string $from, string $to, bool $isRange, string $supplier, string $item, $quantity, ?int $exceptId): void
     {
-        $this->requireTable();
-        abort_unless($this->hasShopColumns(), 500, 'Import database/sql/2026_12_29_stock_balances_shop_columns.sql first.');
-        $data = $request->validate([
-            'from'               => 'nullable|date_format:Y-m-d',
-            'to'                 => 'nullable|date_format:Y-m-d',
-            'supplier_code'      => 'required|string|max:50',
-            'item_code'          => 'required|string|max:50',
+        if ($quantity === null || $quantity === '') {
+            return;
+        }
+        $row = $this->balanceRows($from, $to, $isRange)->first(fn ($r) => $r['supplier_code'] === $supplier && $r['item_code'] === $item);
+        $balance = $row ? (float) $row['quantity'] : 0.0;
+        $others = (float) DB::table('stock_balance_allocations')
+            ->where('period_from', $from)->where('period_to', $to)
+            ->whereRaw('UPPER(TRIM(supplier_code)) = ?', [$supplier])->where('item_code', $item)
+            ->when($exceptId, fn ($q) => $q->where('id', '<>', $exceptId))
+            ->sum('quantity');
+        $left = round($balance - $others, 2);
+        if ((float) $quantity > $left + 0.004) {
+            throw \Illuminate\Validation\ValidationException::withMessages([
+                'quantity' => 'Only ' . rtrim(rtrim(number_format(max(0, $left), 2, '.', ''), '0'), '.') . ' of the balance ' . rtrim(rtrim(number_format($balance, 2, '.', ''), '0'), '.') . ' is left for this shop.',
+            ]);
+        }
+    }
+
+    private function validatedPart(Request $request, bool $new): array
+    {
+        return $request->validate(($new ? [
+            'from'          => 'nullable|date_format:Y-m-d',
+            'to'            => 'nullable|date_format:Y-m-d',
+            'supplier_code' => 'required|string|max:50',
+            'item_code'     => 'required|string|max:50',
+        ] : []) + [
+            'quantity'           => 'nullable|numeric|gt:0|max:9999999999',
             'shop_name'          => 'nullable|string|max:150',
             'bill_received_name' => 'nullable|string|max:150',
             'supplier_gave'      => 'nullable|string|max:150',
         ]);
-        [$from, $to] = $this->period($request);
-        $key = ['period_from' => $from, 'period_to' => $to,
-                'supplier_code' => strtoupper(trim($data['supplier_code'])), 'item_code' => trim($data['item_code'])];
-        // Only these three columns change (BP and the note stay as they are)
+    }
+
+    private function partValues(array $data): array
+    {
         $values = [];
+        if (array_key_exists('quantity', $data)) {
+            $values['quantity'] = $data['quantity'] === null || $data['quantity'] === '' ? null : round((float) $data['quantity'], 2);
+        }
         foreach (self::SHOP_COLUMNS as $c) {
             if (array_key_exists($c, $data)) {
                 $v = trim((string) ($data[$c] ?? ''));
                 $values[$c] = $v === '' ? null : $v;
             }
         }
-        $values['updated_at'] = now();
-        if (DB::table('stock_balances')->where($key)->exists()) {
-            DB::table('stock_balances')->where($key)->update($values);
-        } else {
-            DB::table('stock_balances')->insert($key + $values + ['created_at' => now()]);
-        }
-        return response()->json(['ok' => true]);
+        return $values;
     }
 
-    private function hasShopColumns(): bool
+    private function partJson($a): array
     {
-        return Schema::hasColumns('stock_balances', self::SHOP_COLUMNS);
+        return [
+            'id' => (int) $a->id,
+            'quantity' => $a->quantity === null ? null : (float) $a->quantity,
+            'shop_name' => $a->shop_name,
+            'bill_received_name' => $a->bill_received_name,
+            'supplier_gave' => $a->supplier_gave,
+        ];
     }
 
-    /** PUT /stock-management { from, to, supplier_code, item_code, bought_weight, bought_packs, description } */
-    public function save(Request $request)
+    /** A saved period is "today" (sales table) when it is the working day, otherwise sales history. */
+    private function storedIsRange(string $from, string $to): bool
+    {
+        $working = substr((string) (Setting::value('value') ?? ''), 0, 10) ?: now()->toDateString();
+        return !($from === $to && $from === $working);
+    }
+
+    private function hasAllocations(): bool
+    {
+        return Schema::hasTable('stock_balance_allocations');
+    }
+
+    private function requireAllocations(): void
     {
         $this->requireTable();
-        $data = $request->validate([
-            'from'          => 'nullable|date_format:Y-m-d',
-            'to'            => 'nullable|date_format:Y-m-d',
-            'supplier_code' => 'required|string|max:50',
-            'item_code'     => 'required|string|max:50',
-            // Removes a record added by hand (only its saved values; sales are never touched)
-            'delete'        => 'nullable|boolean',
-            'bought_weight' => 'nullable|numeric|min:0|max:9999999999',
-            'bought_packs'  => 'nullable|numeric|min:0|max:9999999999',
-            'description'   => 'nullable|string|max:2000',
-        ]);
-        [$from, $to] = $this->period($request);
-        $supplier = strtoupper(trim($data['supplier_code']));
-        $itemCode = trim($data['item_code']);
-        if (!empty($data['delete'])) {
-            DB::table('stock_balances')->where('period_from', $from)->where('period_to', $to)
-                ->where('supplier_code', $supplier)->where('item_code', $itemCode)->delete();
-            return response()->json(['ok' => true]);
-        }
-
-        DB::table('stock_balances')->updateOrInsert(
-            ['period_from' => $from, 'period_to' => $to, 'supplier_code' => $supplier, 'item_code' => $itemCode],
-            [
-                'bought_weight' => array_key_exists('bought_weight', $data) && $data['bought_weight'] !== null ? round((float) $data['bought_weight'], 2) : null,
-                'bought_packs'  => array_key_exists('bought_packs', $data) && $data['bought_packs'] !== null ? round((float) $data['bought_packs'], 2) : null,
-                'description'   => isset($data['description']) && trim($data['description']) !== '' ? trim($data['description']) : null,
-                'updated_at'    => now(),
-                'created_at'    => now(),
-            ]
-        );
-        return response()->json(['ok' => true]);
+        abort_unless($this->hasAllocations(), 500, 'Import database/sql/2026_12_29_stock_balance_allocations.sql first.');
     }
 
     /** [from, to, isRange]: both dates given = range, otherwise the working date (today's sales) */
