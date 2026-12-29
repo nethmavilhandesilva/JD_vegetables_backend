@@ -17,12 +17,21 @@ use Illuminate\Support\Facades\Schema;
  */
 class StockManagementController extends Controller
 {
+    /** Columns typed on the Stock Balances page (where the remaining stock is sold). */
+    private const SHOP_COLUMNS = ['shop_name', 'bill_received_name', 'supplier_gave'];
+
     /** GET /stock-management?from=YYYY-MM-DD&to=YYYY-MM-DD */
     public function index(Request $request)
     {
         $this->requireTable();
         [$from, $to, $isRange] = $this->period($request);
 
+        return response()->json(['from' => $from, 'to' => $to, 'range' => $isRange, 'rows' => $this->rows($from, $to, $isRange)]);
+    }
+
+    /** Sold / bought per supplier + item for a period, with the values saved for that period. */
+    private function rows(string $from, string $to, bool $isRange)
+    {
         $query = $isRange
             ? DB::table('sales_histories')->whereBetween(DB::raw('DATE(Date)'), [$from, $to])
             : DB::table('sales');
@@ -67,18 +76,81 @@ class StockManagementController extends Controller
             }
         }
 
-        $rows = collect($rows)->map(function ($r, $key) use ($saved) {
+        return collect($rows)->map(function ($r, $key) use ($saved) {
             $s = $saved->get($key);
-            return array_merge(['manual' => false], $r, [
+            $row = array_merge(['manual' => false], $r, [
                 'sold_weight'   => round($r['sold_weight'], 2),
                 'sold_packs'    => round($r['sold_packs'], 2),
                 'bought_weight' => $s && $s->bought_weight !== null ? (float) $s->bought_weight : null,
                 'bought_packs'  => $s && $s->bought_packs !== null ? (float) $s->bought_packs : null,
                 'description'   => $s->description ?? null,
             ]);
+            foreach (self::SHOP_COLUMNS as $c) {
+                $row[$c] = $s->{$c} ?? null;
+            }
+            return $row;
         })->sortBy([['supplier_code', 'asc'], ['item_code', 'asc']])->values();
+    }
 
-        return response()->json(['from' => $from, 'to' => $to, 'range' => $isRange, 'rows' => $rows]);
+    /**
+     * Stock Balances page (bottom bar): the supplier + item rows of Stock Management with stock
+     * left over (Balance = BP - SP above 0; BP is the sold packs until it is typed), with the shop
+     * the balance is sold in, who received the bill and what the supplier gave.
+     * GET /stock-balances?from=YYYY-MM-DD&to=YYYY-MM-DD
+     */
+    public function balances(Request $request)
+    {
+        $this->requireTable();
+        [$from, $to, $isRange] = $this->period($request);
+        $rows = $this->rows($from, $to, $isRange)->map(function ($r) {
+            $bought = $r['bought_packs'] ?? ($r['sold_packs'] > 0 ? $r['sold_packs'] : null);
+            $r['quantity'] = $bought === null ? null : round($bought - $r['sold_packs'], 2);
+            return $r;
+        })->filter(fn ($r) => $r['quantity'] !== null && $r['quantity'] > 0.004)->values();
+
+        return response()->json([
+            'from' => $from, 'to' => $to, 'range' => $isRange, 'rows' => $rows,
+            'can_save' => $this->hasShopColumns(),
+        ]);
+    }
+
+    /** PUT /stock-balances { from, to, supplier_code, item_code, shop_name, bill_received_name, supplier_gave } */
+    public function saveBalance(Request $request)
+    {
+        $this->requireTable();
+        abort_unless($this->hasShopColumns(), 500, 'Import database/sql/2026_12_29_stock_balances_shop_columns.sql first.');
+        $data = $request->validate([
+            'from'               => 'nullable|date_format:Y-m-d',
+            'to'                 => 'nullable|date_format:Y-m-d',
+            'supplier_code'      => 'required|string|max:50',
+            'item_code'          => 'required|string|max:50',
+            'shop_name'          => 'nullable|string|max:150',
+            'bill_received_name' => 'nullable|string|max:150',
+            'supplier_gave'      => 'nullable|string|max:150',
+        ]);
+        [$from, $to] = $this->period($request);
+        $key = ['period_from' => $from, 'period_to' => $to,
+                'supplier_code' => strtoupper(trim($data['supplier_code'])), 'item_code' => trim($data['item_code'])];
+        // Only these three columns change (BP and the note stay as they are)
+        $values = [];
+        foreach (self::SHOP_COLUMNS as $c) {
+            if (array_key_exists($c, $data)) {
+                $v = trim((string) ($data[$c] ?? ''));
+                $values[$c] = $v === '' ? null : $v;
+            }
+        }
+        $values['updated_at'] = now();
+        if (DB::table('stock_balances')->where($key)->exists()) {
+            DB::table('stock_balances')->where($key)->update($values);
+        } else {
+            DB::table('stock_balances')->insert($key + $values + ['created_at' => now()]);
+        }
+        return response()->json(['ok' => true]);
+    }
+
+    private function hasShopColumns(): bool
+    {
+        return Schema::hasColumns('stock_balances', self::SHOP_COLUMNS);
     }
 
     /** PUT /stock-management { from, to, supplier_code, item_code, bought_weight, bought_packs, description } */

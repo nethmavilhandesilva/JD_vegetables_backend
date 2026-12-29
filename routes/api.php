@@ -65,6 +65,8 @@ Route::middleware('auth:sanctum')->group(function () {
     // Stock Management (bottom bar): sold per supplier + item, goods bought typed by hand, balance note
     Route::get('/stock-management', [StockManagementController::class, 'index']);
     Route::put('/stock-management', [StockManagementController::class, 'save']);
+    Route::get('/stock-balances', [StockManagementController::class, 'balances']);
+    Route::put('/stock-balances', [StockManagementController::class, 'saveBalance']);
     //fetching sales to table bellow
     Route::get('/sales/all-sales-data', [SalesEntryController::class, 'getAllSales2']);
 
