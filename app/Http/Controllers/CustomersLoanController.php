@@ -82,6 +82,7 @@ class CustomersLoanController extends Controller
         return $loans->map(function ($loan) {
             return [
                 'id' => $loan->id, // Use IncomeExpenses ID for Edit/Delete
+                'status' => $loan->status ?? null, // 'settled' = marked settled with the Settle button
                 'date' => $loan->Date ? substr((string) $loan->Date, 0, 10) : ($loan->created_at ? $loan->created_at->toDateString() : null),
                 'customer_id' => $loan->customer_id,
                 'loan_type' => $loan->loan_type,
@@ -545,12 +546,37 @@ class CustomersLoanController extends Controller
      * Running loan total for a farmer, from the farmer_old / farmer_today entries.
      * Same sign rules as getTotalLoanAmount: negative means the farmer owes money.
      */
+    /**
+     * Settle button of a farmer loan: the same record is marked settled (status 'settled'),
+     * no new record is added. settled=false undoes it.
+     * POST /customers-loans/{id}/settle  { settled: true|false }
+     */
+    public function settleLoan(Request $request, $id): JsonResponse
+    {
+        $data = $request->validate(['settled' => 'required|boolean']);
+        if (!\Illuminate\Support\Facades\Schema::hasColumn('income_expenses', 'status')) {
+            return response()->json(['message' => 'The income_expenses table has no status column.'], 500);
+        }
+        $loan = IncomeExpenses::findOrFail($id);
+        if ($loan->loan_type !== 'farmer_old') {
+            return response()->json(['message' => 'Only a farmer loan can be settled here.'], 422);
+        }
+        if ($loan->status === 'return') {
+            return response()->json(['message' => 'This loan was a returned cheque.'], 422);
+        }
+        $loan->status = $data['settled'] ? 'settled' : null;
+        $loan->save();
+
+        return response()->json(['id' => $loan->id, 'status' => $loan->status]);
+    }
+
     public function getFarmerTotalLoanAmount($supplierCode): JsonResponse
     {
         $totals = IncomeExpenses::where('supplier_code', $supplierCode)
             ->where(function ($q) {
+                // Returned cheques and loans marked settled (Settle button) do not count
                 $q->whereNull('status')
-                    ->orWhere('status', '!=', 'return');
+                    ->orWhereNotIn('status', ['return', 'settled']);
             })
             ->selectRaw("
                 SUM(CASE WHEN loan_type = 'farmer_today' THEN amount ELSE 0 END) AS today_sum,

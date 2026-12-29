@@ -141,6 +141,7 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/customers-loans/{customerId}/total', [CustomersLoanController::class, 'getCustomerLoanTotal']);
     Route::put('/customers-loans/{id}', [CustomersLoanController::class, 'update']);
     Route::delete('/customers-loans/{id}', [CustomersLoanController::class, 'destroy']);
+    Route::post('/customers-loans/{id}/settle', [CustomersLoanController::class, 'settleLoan'])->whereNumber('id');
 
     // GRN UPDATE
     Route::get('/not-changing-grns', [GrnEntryController::class, 'getNotChangingGRNs']);
