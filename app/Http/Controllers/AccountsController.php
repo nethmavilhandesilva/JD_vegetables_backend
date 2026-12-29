@@ -454,7 +454,10 @@ class AccountsController extends Controller
             // How the new money came: cash, cheque (also added to Accounts -> Cheques) or bank
             'payment_method' => 'nullable|in:cash,cheque,bank',
             'cheque_date'   => 'nullable|date_format:Y-m-d|required_if:payment_method,cheque',
+            // Delete on a credit bill: its cheque payments and their cheques go too
+            'remove_bill'   => 'nullable|boolean',
         ], ['cheque_date.required_if' => 'Enter the cheque date.']);
+        $removeBill = !empty($data['remove_bill']);
         $code = strtoupper(trim($code));
         $amount = round((float) ($data['amount'] ?? 0), 2);
         $method = $data['payment_method'] ?? null;
@@ -511,8 +514,23 @@ class AccountsController extends Controller
             ? mb_substr(trim($methodNote . ($base['note'] ? ' · ' . $base['note'] : '')), 0, 255)
             : $base['note'];
         $chequeId = null;
-        $ids = DB::transaction(function () use ($base, $amount, $creditUsed, $closes, $hasFlags, $adjustment, $newMoneyNote, $makeCheque, $data, $code, &$chequeId) {
+        $chequesDeleted = 0;
+        $ids = DB::transaction(function () use ($base, $amount, $creditUsed, $closes, $hasFlags, $adjustment, $newMoneyNote, $makeCheque, $data, $code, $billKey, $removeBill, &$chequeId, &$chequesDeleted) {
             $ids = [];
+            if ($removeBill && $billKey) {
+                // Payments of this bill made by cheque: delete them with their cheques; the bill
+                // is then closed with what is left (so its balance stays 0)
+                $chequeRows = DB::table('customer_bill_settlements')
+                    ->where('customer_code', $code)->where('bill_key', $billKey)
+                    ->where('note', 'like', 'Cheque %')
+                    ->when($hasFlags, fn ($q) => $q->where(fn ($w) => $w->whereNull('from_credit')->orWhere('from_credit', 0)))
+                    ->lockForUpdate()->get();
+                if ($chequeRows->isNotEmpty()) {
+                    $chequesDeleted = \App\Models\CustomerCheque::deleteForSettlements($chequeRows);
+                    $adjustment = round($adjustment + $chequeRows->sum(fn ($r) => (float) $r->amount), 2);
+                    DB::table('customer_bill_settlements')->whereIn('id', $chequeRows->pluck('id'))->delete();
+                }
+            }
             if ($creditUsed > 0) {
                 $ids[] = DB::table('customer_bill_settlements')->insertGetId(array_merge($base, [
                     'amount' => $creditUsed, 'from_credit' => 1, 'closes_bill' => ($closes && $amount <= 0) ? 1 : 0,
@@ -538,16 +556,22 @@ class AccountsController extends Controller
             return $ids;
         });
 
-        return response()->json(['ids' => $ids, 'cheque_id' => $chequeId], 201);
+        return response()->json(['ids' => $ids, 'cheque_id' => $chequeId, 'cheques_deleted' => $chequesDeleted], 201);
     }
 
-    /** Remove a settlement entered by mistake. */
+    /** Remove a settlement entered by mistake (a payment by cheque takes its cheque with it). */
     public function destroySettlement(int $id)
     {
+        $chequesDeleted = 0;
         if ($this->tableExists('customer_bill_settlements')) {
-            DB::table('customer_bill_settlements')->where('id', $id)->delete();
+            $chequesDeleted = DB::transaction(function () use ($id) {
+                $rows = DB::table('customer_bill_settlements')->where('id', $id)->lockForUpdate()->get();
+                $count = \App\Models\CustomerCheque::deleteForSettlements($rows);
+                DB::table('customer_bill_settlements')->where('id', $id)->delete();
+                return $count;
+            });
         }
-        return response()->json(['deleted' => true]);
+        return response()->json(['deleted' => true, 'cheques_deleted' => $chequesDeleted]);
     }
 
     /**

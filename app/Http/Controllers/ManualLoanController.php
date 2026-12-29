@@ -139,15 +139,18 @@ class ManualLoanController extends Controller
         return response()->json(['saved' => true], 201);
     }
 
-    /** Remove a customer loan typed in by mistake, with the payments saved against it. */
+    /** Remove a customer loan typed in by mistake, with the payments saved against it (and their cheques). */
     public function destroyCustomerLoan(int $id)
     {
         $this->requireCustomerTables();
-        DB::transaction(function () use ($id) {
+        $chequesDeleted = DB::transaction(function () use ($id) {
+            $payments = DB::table('customer_bill_settlements')->where('bill_key', 'loan|' . $id)->lockForUpdate()->get();
+            $count = \App\Models\CustomerCheque::deleteForSettlements($payments);
             DB::table('customer_bill_settlements')->where('bill_key', 'loan|' . $id)->delete();
             DB::table('customer_manual_loans')->where('id', $id)->delete();
+            return $count;
         });
-        return response()->json(['deleted' => true]);
+        return response()->json(['deleted' => true, 'cheques_deleted' => $chequesDeleted]);
     }
 
     /** worker_name to save; nothing while the column is missing, unless a name was typed. */
