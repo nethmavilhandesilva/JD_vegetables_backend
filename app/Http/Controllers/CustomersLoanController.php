@@ -619,6 +619,72 @@ class CustomersLoanController extends Controller
         });
     }
 
+    /**
+     * Settle a farmer's loans from a supplier bill (Supplier Report print). The amount is spread
+     * over the farmer's open loan records, oldest first, on the same records (settled_amount /
+     * status 'settled'), so the Loan Management Board shows them settled. No new record is added.
+     * POST /farmers/{supplierCode}/settle-loans { amount }
+     */
+    public function settleFarmerLoans(Request $request, $supplierCode): JsonResponse
+    {
+        $data = $request->validate(['amount' => 'required|numeric|gt:0']);
+        $schema = \Illuminate\Support\Facades\Schema::class;
+        if (!$schema::hasColumn('income_expenses', 'status')) {
+            return response()->json(['message' => 'The income_expenses table has no status column.'], 500);
+        }
+        $hasSettled = $schema::hasColumn('income_expenses', 'settled_amount');
+        $pay = round((float) $data['amount'], 2);
+
+        return \Illuminate\Support\Facades\DB::transaction(function () use ($supplierCode, $pay, $hasSettled) {
+            $loans = IncomeExpenses::where('supplier_code', $supplierCode)
+                ->where('loan_type', 'farmer_old')
+                ->where(function ($q) {
+                    $q->whereNull('status')->orWhereNotIn('status', ['return', 'settled']);
+                })
+                ->orderBy('Date')->orderBy('id')
+                ->lockForUpdate()
+                ->get();
+
+            $open = $loans->map(fn ($l) => [$l, round(abs((float) $l->amount) - $this->settledSoFar($l, $hasSettled), 2)])
+                ->filter(fn ($x) => $x[1] > 0.009)->values();
+            $left = round($open->sum(fn ($x) => $x[1]), 2);
+            if ($left <= 0.009) {
+                return response()->json(['message' => 'This supplier has no loan left to settle.'], 422);
+            }
+            if ($pay > $left + 0.009) {
+                return response()->json(['message' => 'Only Rs. ' . number_format($left, 2) . ' of the loan is left to settle.'], 422);
+            }
+
+            $rest = $pay;
+            $updated = [];
+            foreach ($open as [$loan, $loanLeft]) {
+                if ($rest <= 0.009) break;
+                $part = round(min($rest, $loanLeft), 2);
+                $loanAmount = round(abs((float) $loan->amount), 2);
+                $newSettled = round(min($loanAmount, $this->settledSoFar($loan, $hasSettled) + $part), 2);
+                $full = $newSettled >= $loanAmount - 0.009;
+                if (!$hasSettled && !$full) {
+                    throw new \Illuminate\Http\Exceptions\HttpResponseException(response()->json([
+                        'message' => 'Import database/sql/2026_12_29_income_expenses_settled_amount.sql first (needed for part settlements).',
+                    ], 500));
+                }
+                $loan->status = $full ? 'settled' : null;
+                if ($hasSettled) {
+                    $loan->settled_amount = $newSettled;
+                }
+                $loan->save();
+                $updated[] = ['id' => $loan->id, 'settled_amount' => $newSettled, 'fully_settled' => $full];
+                $rest = round($rest - $part, 2);
+            }
+
+            return response()->json([
+                'settled' => $pay,
+                'remaining' => round(max(0, $left - $pay), 2),
+                'loans' => $updated,
+            ]);
+        });
+    }
+
     /** How much of a farmer loan is settled so far (a record marked 'settled' is settled in full). */
     private function settledSoFar($loan, bool $hasSettled): float
     {
