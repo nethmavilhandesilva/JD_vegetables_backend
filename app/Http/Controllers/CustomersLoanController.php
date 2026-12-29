@@ -82,7 +82,9 @@ class CustomersLoanController extends Controller
         return $loans->map(function ($loan) {
             return [
                 'id' => $loan->id, // Use IncomeExpenses ID for Edit/Delete
-                'status' => $loan->status ?? null, // 'settled' = marked settled with the Settle button
+                'status' => $loan->status ?? null, // 'settled' = fully settled with the Settle button
+                // Farmer loan: settled so far (part settlements) and what is left
+                'settled_amount' => $loan->loan_type === 'farmer_old' ? $this->settledSoFar($loan, array_key_exists('settled_amount', $loan->getAttributes())) : null,
                 'date' => $loan->Date ? substr((string) $loan->Date, 0, 10) : ($loan->created_at ? $loan->created_at->toDateString() : null),
                 'customer_id' => $loan->customer_id,
                 'loan_type' => $loan->loan_type,
@@ -547,40 +549,101 @@ class CustomersLoanController extends Controller
      * Same sign rules as getTotalLoanAmount: negative means the farmer owes money.
      */
     /**
-     * Settle button of a farmer loan: the same record is marked settled (status 'settled'),
-     * no new record is added. settled=false undoes it.
-     * POST /customers-loans/{id}/settle  { settled: true|false }
+     * Settle button of a farmer loan. Settles on the same record, no new record is added:
+     *  { amount: X }  the farmer settles X now. settled_amount goes up by X; when it reaches the
+     *                 loan amount the record is fully settled (status 'settled').
+     *  { undo: true } clears the settlement (nothing settled).
+     *  { settled: true|false } (older screens) settles the rest / clears it.
+     * POST /customers-loans/{id}/settle
      */
     public function settleLoan(Request $request, $id): JsonResponse
     {
-        $data = $request->validate(['settled' => 'required|boolean']);
-        if (!\Illuminate\Support\Facades\Schema::hasColumn('income_expenses', 'status')) {
+        $data = $request->validate([
+            'amount'  => 'nullable|numeric|gt:0',
+            'undo'    => 'nullable|boolean',
+            'settled' => 'nullable|boolean',
+        ]);
+        $schema = \Illuminate\Support\Facades\Schema::class;
+        if (!$schema::hasColumn('income_expenses', 'status')) {
             return response()->json(['message' => 'The income_expenses table has no status column.'], 500);
         }
-        $loan = IncomeExpenses::findOrFail($id);
-        if ($loan->loan_type !== 'farmer_old') {
-            return response()->json(['message' => 'Only a farmer loan can be settled here.'], 422);
-        }
-        if ($loan->status === 'return') {
-            return response()->json(['message' => 'This loan was a returned cheque.'], 422);
-        }
-        $loan->status = $data['settled'] ? 'settled' : null;
-        $loan->save();
+        $hasSettled = $schema::hasColumn('income_expenses', 'settled_amount');
 
-        return response()->json(['id' => $loan->id, 'status' => $loan->status]);
+        return \Illuminate\Support\Facades\DB::transaction(function () use ($data, $id, $hasSettled) {
+            $loan = IncomeExpenses::lockForUpdate()->findOrFail($id);
+            if ($loan->loan_type !== 'farmer_old') {
+                return response()->json(['message' => 'Only a farmer loan can be settled here.'], 422);
+            }
+            if ($loan->status === 'return') {
+                return response()->json(['message' => 'This loan was a returned cheque.'], 422);
+            }
+            $loanAmount = round(abs((float) $loan->amount), 2);
+            $already = $this->settledSoFar($loan, $hasSettled);
+
+            if (!empty($data['undo']) || (array_key_exists('settled', $data) && $data['settled'] === false)) {
+                $newSettled = 0.0;
+            } else {
+                $pay = array_key_exists('amount', $data) && $data['amount'] !== null
+                    ? round((float) $data['amount'], 2)
+                    : round($loanAmount - $already, 2); // settled=true: the rest
+                $left = round($loanAmount - $already, 2);
+                if ($left <= 0.009) {
+                    return response()->json(['message' => 'This loan is already fully settled.'], 422);
+                }
+                if ($pay <= 0) {
+                    return response()->json(['message' => 'Enter the amount settled.'], 422);
+                }
+                if ($pay > $left + 0.009) {
+                    return response()->json(['message' => 'Only Rs. ' . number_format($left, 2) . ' of this loan is left to settle.'], 422);
+                }
+                $newSettled = round(min($loanAmount, $already + $pay), 2);
+                if (!$hasSettled && $newSettled < $loanAmount - 0.009) {
+                    return response()->json(['message' => 'Import database/sql/2026_12_29_income_expenses_settled_amount.sql first (needed for part settlements).'], 500);
+                }
+            }
+
+            $full = $loanAmount > 0 && $newSettled >= $loanAmount - 0.009;
+            $loan->status = $full ? 'settled' : null;
+            if ($hasSettled) {
+                $loan->settled_amount = $newSettled > 0 ? $newSettled : null;
+            }
+            $loan->save();
+
+            return response()->json([
+                'id' => $loan->id,
+                'status' => $loan->status,
+                'settled_amount' => $newSettled,
+                'remaining' => round(max(0, $loanAmount - $newSettled), 2),
+                'fully_settled' => $full,
+            ]);
+        });
+    }
+
+    /** How much of a farmer loan is settled so far (a record marked 'settled' is settled in full). */
+    private function settledSoFar($loan, bool $hasSettled): float
+    {
+        $loanAmount = round(abs((float) $loan->amount), 2);
+        if ($loan->status === 'settled') {
+            return $loanAmount;
+        }
+        return $hasSettled ? round(min($loanAmount, (float) ($loan->settled_amount ?? 0)), 2) : 0.0;
     }
 
     public function getFarmerTotalLoanAmount($supplierCode): JsonResponse
     {
+        // A farmer loan counts only with what is not settled yet (Settle button: settled_amount)
+        $oldExpr = \Illuminate\Support\Facades\Schema::hasColumn('income_expenses', 'settled_amount')
+            ? 'amount - COALESCE(settled_amount, 0)'
+            : 'amount';
         $totals = IncomeExpenses::where('supplier_code', $supplierCode)
             ->where(function ($q) {
-                // Returned cheques and loans marked settled (Settle button) do not count
+                // Returned cheques and loans fully settled (Settle button) do not count
                 $q->whereNull('status')
                     ->orWhereNotIn('status', ['return', 'settled']);
             })
             ->selectRaw("
                 SUM(CASE WHEN loan_type = 'farmer_today' THEN amount ELSE 0 END) AS today_sum,
-                SUM(CASE WHEN loan_type = 'farmer_old' THEN amount ELSE 0 END) AS old_sum
+                SUM(CASE WHEN loan_type = 'farmer_old' THEN $oldExpr ELSE 0 END) AS old_sum
             ")
             ->first();
 
