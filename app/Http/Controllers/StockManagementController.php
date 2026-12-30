@@ -245,6 +245,44 @@ class StockManagementController extends Controller
         abort_unless($this->hasAllocations(), 500, 'Import database/sql/2026_12_29_stock_balance_allocations.sql first.');
     }
 
+    /** PUT /stock-management { from, to, supplier_code, item_code, bought_weight, bought_packs, description } */
+    public function save(Request $request)
+    {
+        $this->requireTable();
+        $data = $request->validate([
+            'from'          => 'nullable|date_format:Y-m-d',
+            'to'            => 'nullable|date_format:Y-m-d',
+            'supplier_code' => 'required|string|max:50',
+            'item_code'     => 'required|string|max:50',
+            // Removes a record added by hand (only its saved values; sales are never touched)
+            'delete'        => 'nullable|boolean',
+            'bought_weight' => 'nullable|numeric|min:0|max:9999999999',
+            'bought_packs'  => 'nullable|numeric|min:0|max:9999999999',
+            'description'   => 'nullable|string|max:2000',
+        ]);
+        [$from, $to] = $this->period($request);
+        $supplier = strtoupper(trim($data['supplier_code']));
+        $itemCode = trim($data['item_code']);
+        if (!empty($data['delete'])) {
+            DB::table('stock_balances')->where('period_from', $from)->where('period_to', $to)
+                ->where('supplier_code', $supplier)->where('item_code', $itemCode)->delete();
+            return response()->json(['ok' => true]);
+        }
+
+        DB::table('stock_balances')->updateOrInsert(
+            ['period_from' => $from, 'period_to' => $to, 'supplier_code' => $supplier, 'item_code' => $itemCode],
+            [
+                'bought_weight' => array_key_exists('bought_weight', $data) && $data['bought_weight'] !== null ? round((float) $data['bought_weight'], 2) : null,
+                'bought_packs'  => array_key_exists('bought_packs', $data) && $data['bought_packs'] !== null ? round((float) $data['bought_packs'], 2) : null,
+                'description'   => isset($data['description']) && trim($data['description']) !== '' ? trim($data['description']) : null,
+                'updated_at'    => now(),
+                'created_at'    => now(),
+            ]
+        );
+        return response()->json(['ok' => true]);
+    }
+
+
     /** [from, to, isRange]: both dates given = range, otherwise the working date (today's sales) */
     private function period(Request $request): array
     {
