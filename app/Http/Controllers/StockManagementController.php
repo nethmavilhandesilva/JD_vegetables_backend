@@ -337,11 +337,15 @@ class StockManagementController extends Controller
         $ok = fn ($d) => is_string($d) && preg_match('/^\d{4}-\d{2}-\d{2}$/', $d);
         $from = $request->input('from');
         $to = $request->input('to');
-        if ($ok($from) && $ok($to)) {
-            return $from <= $to ? [$from, $to, true] : [$to, $from, true];
-        }
         $working = substr((string) (Setting::value('value') ?? ''), 0, 10);
         $day = $ok($working) ? $working : now()->toDateString();
+        if ($ok($from) && $ok($to)) {
+            // The working day chosen as the date: today's sales (not sales history)
+            if ($from === $to && $from === $day) {
+                return [$day, $day, false];
+            }
+            return $from <= $to ? [$from, $to, true] : [$to, $from, true];
+        }
         return [$day, $day, false];
     }
 
