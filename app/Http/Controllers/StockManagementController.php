@@ -222,7 +222,7 @@ class StockManagementController extends Controller
         }
         $new = array_values(array_filter(self::BILL_COLUMNS, fn ($c) => array_key_exists($c, $data)));
         if ($new) {
-            abort_unless($this->hasBillColumns(), 500, 'Import database/sql/2026_12_30_stock_balance_allocations_bill_status.sql first.');
+            abort_unless($this->hasBillColumns(), 500, 'The Bill Received / Status columns could not be added to stock_balance_allocations.');
             if (in_array('bill_received_date', $new, true)) {
                 $values['bill_received_date'] = $data['bill_received_date'] ?: null;
             }
@@ -258,9 +258,28 @@ class StockManagementController extends Controller
         return !($from === $to && $from === $working);
     }
 
+    /**
+     * Bill Received / Status columns. When the SQL file was not imported they are added here
+     * (same as database/sql/2026_12_30_stock_balance_allocations_bill_status.sql).
+     */
     private function hasBillColumns(): bool
     {
-        return $this->hasAllocations() && Schema::hasColumns('stock_balance_allocations', self::BILL_COLUMNS);
+        if (!$this->hasAllocations()) {
+            return false;
+        }
+        if (Schema::hasColumns('stock_balance_allocations', self::BILL_COLUMNS)) {
+            return true;
+        }
+        try {
+            (include database_path('migrations/2026_12_30_000000_add_bill_received_and_status_to_stock_balance_allocations.php'))->up();
+            $name = '2026_12_30_000000_add_bill_received_and_status_to_stock_balance_allocations';
+            if (Schema::hasTable('migrations') && !DB::table('migrations')->where('migration', $name)->exists()) {
+                DB::table('migrations')->insert(['migration' => $name, 'batch' => ((int) DB::table('migrations')->max('batch')) + 1]);
+            }
+        } catch (\Throwable $e) {
+            report($e);
+        }
+        return Schema::hasColumns('stock_balance_allocations', self::BILL_COLUMNS);
     }
 
     private function hasAllocations(): bool
