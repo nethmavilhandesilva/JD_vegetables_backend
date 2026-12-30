@@ -19,6 +19,8 @@ class StockManagementController extends Controller
 {
     /** Typed for each part of a balance on the Stock Balances page (where the remaining stock is sold). */
     private const SHOP_COLUMNS = ['shop_name', 'bill_received_name', 'supplier_gave'];
+    /** Bill Received (date + amount) and Status (pending / paid), per part. */
+    private const BILL_COLUMNS = ['bill_received_date', 'bill_received_amount', 'status'];
 
     /** GET /stock-management?from=YYYY-MM-DD&to=YYYY-MM-DD */
     public function index(Request $request)
@@ -113,6 +115,7 @@ class StockManagementController extends Controller
         return response()->json([
             'from' => $from, 'to' => $to, 'range' => $isRange, 'rows' => $rows,
             'can_save' => $this->hasAllocations(),
+            'can_save_bill' => $this->hasBillColumns(),
         ]);
     }
 
@@ -198,6 +201,10 @@ class StockManagementController extends Controller
             'shop_name'          => 'nullable|string|max:150',
             'bill_received_name' => 'nullable|string|max:150',
             'supplier_gave'      => 'nullable|string|max:150',
+            // Bill Received (date + amount) and Status (pending / paid)
+            'bill_received_date'   => 'nullable|date_format:Y-m-d',
+            'bill_received_amount' => 'nullable|numeric|min:0|max:9999999999',
+            'status'               => 'nullable|in:pending,paid',
         ]);
     }
 
@@ -213,6 +220,20 @@ class StockManagementController extends Controller
                 $values[$c] = $v === '' ? null : $v;
             }
         }
+        $new = array_values(array_filter(self::BILL_COLUMNS, fn ($c) => array_key_exists($c, $data)));
+        if ($new) {
+            abort_unless($this->hasBillColumns(), 500, 'Import database/sql/2026_12_30_stock_balance_allocations_bill_status.sql first.');
+            if (in_array('bill_received_date', $new, true)) {
+                $values['bill_received_date'] = $data['bill_received_date'] ?: null;
+            }
+            if (in_array('bill_received_amount', $new, true)) {
+                $a = $data['bill_received_amount'];
+                $values['bill_received_amount'] = $a === null || $a === '' ? null : round((float) $a, 2);
+            }
+            if (in_array('status', $new, true)) {
+                $values['status'] = $data['status'] ?: null;
+            }
+        }
         return $values;
     }
 
@@ -224,6 +245,9 @@ class StockManagementController extends Controller
             'shop_name' => $a->shop_name,
             'bill_received_name' => $a->bill_received_name,
             'supplier_gave' => $a->supplier_gave,
+            'bill_received_date' => isset($a->bill_received_date) ? substr((string) $a->bill_received_date, 0, 10) : null,
+            'bill_received_amount' => isset($a->bill_received_amount) ? (float) $a->bill_received_amount : null,
+            'status' => $a->status ?? null,
         ];
     }
 
@@ -232,6 +256,11 @@ class StockManagementController extends Controller
     {
         $working = substr((string) (Setting::value('value') ?? ''), 0, 10) ?: now()->toDateString();
         return !($from === $to && $from === $working);
+    }
+
+    private function hasBillColumns(): bool
+    {
+        return $this->hasAllocations() && Schema::hasColumns('stock_balance_allocations', self::BILL_COLUMNS);
     }
 
     private function hasAllocations(): bool
