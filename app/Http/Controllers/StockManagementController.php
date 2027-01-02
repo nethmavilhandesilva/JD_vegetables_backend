@@ -28,7 +28,49 @@ class StockManagementController extends Controller
         $this->requireTable();
         [$from, $to, $isRange] = $this->period($request);
 
-        return response()->json(['from' => $from, 'to' => $to, 'range' => $isRange, 'rows' => $this->rows($from, $to, $isRange)]);
+        return response()->json([
+            'from' => $from, 'to' => $to, 'range' => $isRange, 'rows' => $this->rows($from, $to, $isRange),
+            'charges_used' => $this->chargesUsed($from, $to, $isRange),
+        ]);
+    }
+
+    /**
+     * Advance / hire already deducted on the supplier bills printed for this period, per supplier.
+     * Printing takes them off the supplier (so the next bill does not deduct them again); the page
+     * adds them back so the amounts of the day stay shown.
+     */
+    private function chargesUsed(string $from, string $to, bool $isRange): array
+    {
+        try {
+            if (!Schema::hasTable('supplier_bill_links')) {
+                return [];
+            }
+            $query = $isRange
+                ? DB::table('sales_histories')->whereBetween(DB::raw('DATE(Date)'), [$from, $to])
+                : DB::table('sales');
+            $billNos = $query->where('supplier_bill_printed', 'Y')
+                ->whereNotNull('supplier_bill_no')->where('supplier_bill_no', '<>', '')
+                ->distinct()->pluck('supplier_bill_no')->all();
+            if (!$billNos) {
+                return [];
+            }
+            $hasHire = Schema::hasColumn('supplier_bill_links', 'hire_amount');
+            // The last link of each bill (a bill printed again gets a new link)
+            $ids = DB::table('supplier_bill_links')->whereIn('bill_no', $billNos)->groupBy('bill_no')->selectRaw('MAX(id) AS id')->pluck('id');
+            $out = [];
+            foreach (DB::table('supplier_bill_links')->whereIn('id', $ids)->get() as $l) {
+                $code = strtoupper(trim((string) $l->supplier_code));
+                if ($code === '') {
+                    continue;
+                }
+                $out[$code]['advance'] = round(($out[$code]['advance'] ?? 0) + (float) ($l->advance_amount ?? 0), 2);
+                $out[$code]['hire'] = round(($out[$code]['hire'] ?? 0) + ($hasHire ? (float) ($l->hire_amount ?? 0) : 0), 2);
+            }
+            return $out;
+        } catch (\Throwable $e) {
+            report($e);
+            return [];
+        }
     }
 
     /** Sold / bought per supplier + item for a period, with the values saved for that period. */
